@@ -5,6 +5,10 @@ description: "Import documents from Feishu knowledge bases and Drive."
 
 Feishu is a workplace collaboration platform. Its knowledge bases organize team documents, and Drive stores and shares files. [Feishu website](https://www.feishu.cn/)
 
+This fork reads modern documents (`docx`) through the document-block API and does not request document-export permissions. Legacy documents (`doc`) and online spreadsheets (`sheet`) are skipped in both knowledge bases and Drive. Modern subpages under a skipped knowledge-base node are still imported.
+
+For an existing connection, remove the previously granted document-export scope in the app console, publish the updated permissions, and revoke the old authorization before authorizing again with this build. Previously imported local copies are not automatically deleted. Feishu/Lark account authorization still requires the desktop app.
+
 1. Create or open a **Custom App** in the [Feishu Developer Console](https://open.feishu.cn/app). Copy the permissions JSON below for Knowledge base or Drive.
 2. Go to **Development Configuration → Permissions & Scopes**. Open **Batch import/export scopes** from the menu next to **Add scopes** (批量处理), paste the JSON in the **Import** tab, and confirm the permissions appear under **User scopes**.
 3. In **Security Settings → Redirect URLs**, add `http://127.0.0.1:24682/feishu/oauth/callback`. Make the app available to the account that will sign in, then publish it under **Version Management & Release** and wait for any required approval.
@@ -28,7 +32,6 @@ Selecting a page also imports its subpages that you can read.
       "wiki:node:read",
       "docx:document:readonly",
       "drive:drive:readonly",
-      "drive:export:readonly",
       "offline_access"
     ]
   }
@@ -46,7 +49,6 @@ If a shared folder is missing from the list, paste its link and click **Browse D
     "user": [
       "drive:drive:readonly",
       "docx:document:readonly",
-      "drive:export:readonly",
       "offline_access"
     ]
   }

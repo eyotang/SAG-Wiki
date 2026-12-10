@@ -5,6 +5,10 @@ description: "Import documents from Lark knowledge bases and Drive."
 
 Lark is a workplace collaboration platform. Its knowledge bases organize team documents, and Drive stores and shares files. [Lark website](https://www.larksuite.com/)
 
+This fork reads modern documents (`docx`) through the document-block API and does not request document-export permissions. Legacy documents (`doc`) and online spreadsheets (`sheet`) are skipped in both knowledge bases and Drive. Modern subpages under a skipped knowledge-base node are still imported.
+
+For an existing connection, remove the previously granted document-export scope in the app console, publish the updated permissions, and revoke the old authorization before authorizing again with this build. Previously imported local copies are not automatically deleted. Feishu/Lark account authorization still requires the desktop app.
+
 1. Create or open a **Custom App** in the [Lark Developer Console](https://open.larksuite.com/app). Copy the permissions JSON below for your import type.
 2. In **Permissions & Scopes → Batch import/export → Import**, paste the JSON and confirm the permissions appear under **User scopes**.
 3. In **Security Settings → Redirect URLs**, add `http://127.0.0.1:24682/lark/oauth/callback`. Enable user token refresh if the option appears. Make the app available to the account that will sign in, then publish it.
@@ -22,7 +26,6 @@ Lark is a workplace collaboration platform. Its knowledge bases organize team do
       "wiki:wiki:readonly",
       "drive:drive:readonly",
       "docx:document:readonly",
-      "drive:export:readonly",
       "offline_access"
     ]
   }
@@ -38,7 +41,6 @@ Lark is a workplace collaboration platform. Its knowledge bases organize team do
     "user": [
       "drive:drive:readonly",
       "docx:document:readonly",
-      "drive:export:readonly",
       "offline_access"
     ]
   }

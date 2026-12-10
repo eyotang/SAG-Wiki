@@ -22,7 +22,7 @@ use tokio::{net::TcpListener, sync::oneshot};
 use tokio_util::sync::CancellationToken;
 
 const SCOPES: &str =
-    "drive:drive:readonly docx:document:readonly drive:export:readonly offline_access";
+    "drive:drive:readonly docx:document:readonly offline_access";
 const LOGIN_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Copy)]
@@ -531,6 +531,21 @@ pub(super) async fn token(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_authorization_never_requests_document_export() {
+        for provider in [FEISHU, LARK] {
+            for drive in [false, true] {
+                let url = authorization_url(provider, "test-app", drive, "state", "verifier").unwrap();
+                let fields: std::collections::BTreeMap<_, _> = url.query_pairs().collect();
+                let scopes: Vec<_> = fields["scope"].split_whitespace().collect();
+                assert!(scopes.contains(&"docx:document:readonly"));
+                assert!(scopes.contains(&"offline_access"));
+                assert!(!scopes.contains(&"drive:export:readonly"));
+                assert!(!scopes.contains(&"docs:document:export"));
+            }
+        }
+    }
 
     #[test]
     fn initial_authorization_uses_v2_pkce_and_renewal_stays_on_v3() {

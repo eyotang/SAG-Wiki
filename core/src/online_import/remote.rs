@@ -918,7 +918,9 @@ impl Remote {
                     .get("/open-apis/wiki/v2/spaces/get_node", &[("token", node)])
                     .await?;
                 let node = &response["data"]["node"];
-                items.push(self.feishu_item(node, false)?);
+                if let Some(item) = self.feishu_item(node, false)? {
+                    items.push(item);
+                }
                 if node["has_child"] == false {
                     return Ok(items);
                 }
@@ -951,9 +953,10 @@ impl Remote {
                         path.push(value(&row, "name")?.into());
                         pending.push((format!("drive:{}", value(&row, "token")?), path));
                     } else {
-                        let mut item = self.feishu_item(&row, true)?;
-                        item.folders = folders.clone();
-                        items.push(item);
+                        if let Some(mut item) = self.feishu_item(&row, true)? {
+                            item.folders = folders.clone();
+                            items.push(item);
+                        }
                     }
                 }
             } else {
@@ -966,22 +969,29 @@ impl Remote {
                         pending
                             .push((format!("wiki:{space}:{}", value(&row, "node_token")?), path));
                     }
-                    let mut item = self.feishu_item(&row, false)?;
-                    item.folders = folders.clone();
-                    items.push(item);
+                    if let Some(mut item) = self.feishu_item(&row, false)? {
+                        item.folders = folders.clone();
+                        items.push(item);
+                    }
                 }
             }
         }
         Ok(items)
     }
 
-    fn feishu_item(&self, row: &Value, drive: bool) -> Result<Item> {
+    fn feishu_item(&self, row: &Value, drive: bool) -> Result<Option<Item>> {
+        let kind = value(row, if drive { "type" } else { "obj_type" })?;
+        // These native formats require the document-export API. Keep traversing
+        // Wiki children, but never import the legacy document or sheet itself.
+        if matches!(kind, "doc" | "sheet") {
+            return Ok(None);
+        }
         let region = if self.connection.platform == Platform::Feishu {
             "feishu.cn"
         } else {
             "larksuite.com"
         };
-        Ok(Item {
+        Ok(Some(Item {
             id: value(row, if drive { "token" } else { "obj_token" })?.into(),
             title: value(row, if drive { "name" } else { "title" })?.into(),
             version: row[if drive {
@@ -998,9 +1008,9 @@ impl Remote {
                 format!("https://{region}/wiki/{}", value(row, "node_token")?)
             },
             folders: vec![],
-            kind: value(row, if drive { "type" } else { "obj_type" })?.into(),
+            kind: kind.into(),
             inline: None,
-        })
+        }))
     }
 
     pub async fn fetch(&self, item: &Item) -> Result<Content> {
@@ -1056,14 +1066,7 @@ impl Remote {
                 self.markdown_assets(body).await?
             }
             "docx" => self.docx(id_part(&item.id)?).await?,
-            "doc" | "sheet" => {
-                self.export(
-                    id_part(&item.id)?,
-                    &item.kind,
-                    if item.kind == "doc" { "docx" } else { "xlsx" },
-                )
-                .await?
-            }
+            "doc" | "sheet" => bail!("不导入旧版文档和电子表格；请使用新版文档（docx）"),
             "file" => {
                 let extension = ext(&item.title);
                 ensure!(
@@ -1114,47 +1117,6 @@ impl Remote {
             return download(&self.http, url, limit).await;
         }
         bytes(response, limit).await
-    }
-
-    async fn export(&self, id: &str, kind: &str, extension: &str) -> Result<Content> {
-        let result = self
-            .json(
-                Method::POST,
-                "/open-apis/drive/v1/export_tasks",
-                &[],
-                Some(json!({"token":id,"type":kind,"file_extension":extension})),
-            )
-            .await?;
-        let ticket = id_part(value(&result["data"], "ticket")?)?;
-        for _ in 0..30 {
-            let response = self
-                .get(
-                    &format!("/open-apis/drive/v1/export_tasks/{ticket}"),
-                    &[("token", id)],
-                )
-                .await?;
-            let result = &response["data"]["result"];
-            match result["job_status"].as_i64() {
-                Some(0) => {
-                    let file = id_part(value(result, "file_token")?)?;
-                    let bytes = self
-                        .binary(
-                            &format!("/open-apis/drive/v1/export_tasks/file/{file}/download"),
-                            FILE_LIMIT,
-                        )
-                        .await?;
-                    ensure!(bytes.starts_with(b"PK"), "平台未返回有效的 Office 导出文件");
-                    return Ok(Content {
-                        bytes,
-                        extension: extension.into(),
-                        assets: vec![],
-                    });
-                }
-                Some(1 | 2) => tokio::time::sleep(Duration::from_secs(1)).await,
-                _ => bail!("平台文档导出失败"),
-            }
-        }
-        bail!("平台文档导出超时")
     }
 
     async fn markdown_assets(&self, body: &str) -> Result<Content> {
@@ -1951,6 +1913,81 @@ mod tests {
         assert!(report.issues.is_empty());
         server.abort();
         service.finish().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn feishu_drive_skips_legacy_documents_and_sheets_without_exporting() {
+        for platform in [Platform::Feishu, Platform::Lark] {
+            let (remote, handler) = fixture(platform, true, vec![
+                ("folder_token=folder&", json!({"code":0,"data":{"files":[
+                    {"type":"doc","token":"legacy","name":"Legacy"},
+                    {"type":"sheet","token":"sheet","name":"Sheet"},
+                    {"type":"docx","token":"modern","name":"Modern"},
+                    {"type":"file","token":"attachment","name":"notes.txt"},
+                    {"type":"folder","token":"nested","name":"Nested"}
+                ]}})),
+                ("folder_token=nested&", json!({"code":0,"data":{"files":[
+                    {"type":"sheet","token":"nested-sheet","name":"Nested sheet"},
+                    {"type":"docx","token":"nested-doc","name":"Nested document"}
+                ]}})),
+                ("/open-apis/docx/v1/documents/modern/blocks", json!({"code":0,"data":{"items":[
+                    {"block_id":"page","block_type":1,"children":["text"]},
+                    {"block_id":"text","block_type":2,"text":{"elements":[{"text_run":{"content":"Modern content"}}]}}
+                ]}})),
+            ]).await;
+            let items = remote.items("drive:folder").await.unwrap();
+            assert_eq!(items.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+                ["modern", "attachment", "nested-doc"]);
+            assert_eq!(items[2].folders, ["Nested"]);
+            let content = remote.fetch(&items[0]).await.unwrap();
+            assert!(String::from_utf8(content.bytes).unwrap().contains("Modern content"));
+            handler.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn feishu_wiki_keeps_modern_descendants_of_skipped_nodes() {
+        for platform in [Platform::Feishu, Platform::Lark] {
+            let (remote, handler) = fixture(platform, false, vec![
+                ("/spaces/get_node?token=legacy", json!({"code":0,"data":{"node":{
+                    "node_token":"legacy","obj_token":"old","obj_type":"doc",
+                    "title":"Legacy","has_child":true
+                }}})),
+                ("/spaces/space/nodes?page_size=50&parent_node_token=legacy", json!({"code":0,"data":{"items":[
+                    {"node_token":"sheet-node","obj_token":"sheet","obj_type":"sheet","title":"Sheet","has_child":true}
+                ]}})),
+                ("/spaces/space/nodes?page_size=50&parent_node_token=sheet-node", json!({"code":0,"data":{"items":[
+                    {"node_token":"modern-node","obj_token":"modern","obj_type":"docx","title":"Modern","has_child":false}
+                ]}})),
+            ]).await;
+            let items = remote.items("wiki:space:legacy").await.unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].id, "modern");
+            assert_eq!(items[0].folders, ["Sheet"]);
+            handler.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn feishu_selected_legacy_leaf_is_skipped_and_cannot_be_fetched() {
+        for platform in [Platform::Feishu, Platform::Lark] {
+            for kind in ["doc", "sheet"] {
+                let (remote, handler) = fixture(platform, false, vec![
+                    ("/spaces/get_node?token=leaf", json!({"code":0,"data":{"node":{
+                        "node_token":"leaf","obj_token":"old","obj_type":kind,
+                        "title":"Unsupported","has_child":false
+                    }}})),
+                ]).await;
+                assert!(remote.items("wiki:space:leaf").await.unwrap().is_empty());
+                handler.await.unwrap();
+                let item = Item {
+                    id: "old".into(), title: "Unsupported".into(), version: "1".into(),
+                    link: String::new(), folders: vec![], kind: kind.into(), inline: None,
+                };
+                let error = remote.fetch(&item).await.err().unwrap();
+                assert!(error.to_string().contains("不导入旧版文档和电子表格"));
+            }
+        }
     }
 
     #[tokio::test]
