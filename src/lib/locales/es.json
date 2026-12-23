@@ -2604,5 +2604,8 @@
   "显示全部 {value0} 张": "Mostrar las {value0}",
   "收起图片": "Mostrar menos",
   "查看引用原文": "Ver fuente citada",
-  "图片不可用": "Imagen no disponible"
+  "图片不可用": "Imagen no disponible",
+  "使用企业自建应用身份读取资料，无需个人账号授权。请开通应用身份的只读权限，并将应用加入目标知识库或授予云盘文件夹阅读权限。": "Lee documentos con la identidad de una aplicación personalizada, sin autorización de una cuenta personal. Activa los permisos de solo lectura de la aplicación y concédele acceso a la base de conocimiento o carpeta de Drive.",
+  "此连接使用个人账号授权。请新增企业自建应用连接。": "Esta conexión utiliza la autorización de una cuenta personal. Añade una nueva conexión de aplicación personalizada.",
+  "请填写有效的 App ID": "Introduce un App ID válido."
 }

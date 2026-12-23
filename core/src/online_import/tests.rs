@@ -1,5 +1,46 @@
 use super::*;
 
+#[tokio::test]
+async fn application_connections_save_without_oauth_and_keep_secrets_server_side() {
+    let temp = tempfile::tempdir().unwrap();
+    let service = Service::open(temp.path().join("data")).unwrap();
+    // Keep first imports queued: this persistence test must never contact Feishu.
+    for id in ["busy-one", "busy-two"] {
+        service.online_import.active.lock().unwrap().insert(id.into(), CancellationToken::new());
+    }
+    for platform in [Platform::Feishu, Platform::Lark] {
+        let mut draft = example(temp.path());
+        draft.id.clear();
+        draft.connection = Connection {
+            platform, drive: false, user_access: false,
+            app_id: "test-application".into(), address: String::new(),
+        };
+        draft.resources = vec!["wiki:team".into()];
+        let saved = handle(&service, Action::Save {
+            source: draft, secret: Some("fixture-app-secret".into()), auth_session: None,
+        }).await.unwrap();
+        assert!(!saved.to_string().contains("fixture-app-secret"));
+        let mut saved: Source = serde_json::from_value(saved).unwrap();
+        assert!(!saved.connection.user_access);
+        assert_eq!(models::online_secret(&service.data_dir, &saved.id).unwrap().as_deref(), Some("fixture-app-secret"));
+        saved.name = "Renamed application".into();
+        let saved = handle(&service, Action::Save {
+            source: saved, secret: None, auth_session: None,
+        }).await.unwrap();
+        assert_eq!(saved["name"], "Renamed application");
+        let listed = handle(&service, Action::List { platform }).await.unwrap();
+        assert!(!listed.to_string().contains("fixture-app-secret"));
+        let mut changed: Source = serde_json::from_value(saved).unwrap();
+        changed.connection.app_id = "other-application".into();
+        let error = handle(&service, Action::Save {
+            source: changed, secret: None, auth_session: None,
+        }).await.unwrap_err();
+        assert!(error.to_string().contains("更改账号后请重新填写连接凭据"));
+    }
+    service.online_import.active.lock().unwrap().clear();
+    service.finish().await.unwrap();
+}
+
 #[test]
 fn github_reopens_with_the_narrowest_selected_scopes() {
     let temp = tempfile::tempdir().unwrap();

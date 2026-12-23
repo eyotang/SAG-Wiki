@@ -222,6 +222,10 @@ fn normal_connection(mut connection: Connection) -> Result<Connection> {
             "请填写 Client ID 和操作人 Union ID"
         ),
         Platform::Ima => ensure!(!connection.app_id.is_empty(), "请填写 Client ID"),
+        Platform::Feishu | Platform::Lark => ensure!(
+            !connection.app_id.is_empty() && connection.app_id.len() <= 128,
+            "请填写有效的 App ID"
+        ),
         _ => {}
     }
     if matches!(connection.platform, Platform::Feishu | Platform::Lark) && connection.drive {
@@ -320,10 +324,6 @@ pub(crate) async fn handle(service: &Arc<Service>, action: Action) -> Result<Val
         } => {
             let _guard = service.online_import.access.clone().try_read_owned().context("正在清除本地数据")?;
             let connection = normal_connection(connection)?;
-            ensure!(
-                !connection.platform.supports_account_login() || connection.user_access,
-                "请先完成账号授权"
-            );
             let token = if let Some(session) = auth_session {
                 let grant = account_auth::pending(&service.online_import, &session, &connection)?;
                 account_auth::token(service, None, &connection, Some(grant)).await?
@@ -390,10 +390,6 @@ pub(crate) async fn handle(service: &Arc<Service>, action: Action) -> Result<Val
                     Some(models::online_secret(&service.data_dir, &previous.id)?.with_context(reconnect)?)
                 }
             } else {
-                ensure!(
-                    !source.connection.platform.supports_account_login(),
-                    "请先完成账号授权"
-                );
                 read_secret(service, current.as_ref().map(|source| source.id.as_str()), &source.connection, secret)?
             };
             ensure!(
@@ -421,7 +417,8 @@ pub(crate) async fn handle(service: &Arc<Service>, action: Action) -> Result<Val
             if let Some(current) = current {
                 ensure!(
                     current.connection.platform == source.connection.platform
-                        && current.connection.drive == source.connection.drive,
+                        && current.connection.drive == source.connection.drive
+                        && current.connection.user_access == source.connection.user_access,
                     "已保存连接不能切换平台或类型"
                 );
                 ensure!(

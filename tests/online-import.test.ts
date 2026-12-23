@@ -313,8 +313,8 @@ it.each([
   await vi.waitFor(()=>expect([...document.querySelectorAll('.online-guide h3')].map(heading=>heading.textContent)).toEqual([name,schedule]));
   const copyButtons=[...document.querySelectorAll<HTMLButtonElement>('.online-guide [data-copy-permissions]')];
   if(name==='飞书'||name==='Feishu'||name==='Lark'){
-   expect(copyButtons).toHaveLength(2);
-   const common=['docx:document:readonly','drive:drive:readonly','drive:export:readonly'];
+   expect(copyButtons).toHaveLength(3);
+   const common=['docx:document:readonly','drive:drive:readonly'];
    for(const [index,copy] of copyButtons.entries()){
     expect(copy.textContent).toBe(locale==='en'?'Copy permissions':'复制权限');
     copy.click();
@@ -323,8 +323,8 @@ it.each([
     const wikiScopes=['wiki:space:retrieve','wiki:node:retrieve','wiki:node:read'];
     const feishu=name!=='Lark';
     const wiki=feishu?wikiScopes:['wiki:wiki:readonly'];
-    expect(scopes.tenant).toEqual([]);
-    expect([...scopes.user].sort()).toEqual([...common,'offline_access',...(index===0?wiki:[])].sort());
+    expect([...scopes.tenant].sort()).toEqual(index===0?[...common,...wiki].sort():[]);
+    expect([...scopes.user].sort()).toEqual(index===0?[]:[...common,'offline_access',...(index===1?wiki:[])].sort());
    }
   }else expect(copyButtons).toHaveLength(0);
   const close=locale==='en'?'Close':'关闭';

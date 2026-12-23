@@ -29,7 +29,7 @@
  const apiPlatform=platform==='api';
  const usesAddressOnly=platform==='rss'||repository;
  const desktopAccount=usesAccountLogin&&!web;
- const webAccount=usesAccountLogin&&web;
+ const applicationIdentity=usesAccountLogin&&web;
  const name=onlinePlatforms[platform];
  $: rssExample=$language.startsWith('zh-')?'https://zleap.com/blog/rss.xml':'https://zleap.com/en/blog/rss.xml';
  const accountCopy=platform==='lark'?{
@@ -66,11 +66,12 @@
  let disposed=false;
  let loginSession='',authorizing=false,enterSecret=false,loginTimer:ReturnType<typeof setTimeout>|undefined;
  $: accountAuthorized=!!draft?.connection.user_access;
- $: connectionName=draft?.name.trim()||(desktopAccount?$t(name):'');
+ $: connectionName=draft?.name.trim()||(usesAccountLogin?$t(name):'');
  $: selectionCount=Object.keys(selected).length;
  $: canBrowse=!!draft
   && (!(usesAddressOnly||dingtalk)||!!draft.connection.address.trim())
   && (!(dingtalk||ima)||!!draft.connection.app_id.trim())
+  && (!applicationIdentity||(!accountAuthorized&&!!draft.connection.app_id.trim()&&(!draft.connection.drive||!!draft.connection.address.trim())))
   && (usesAddressOnly||!!draft.id||!!secret.trim());
  $: saveConnectionOnly=desktopAccount&&accountAuthorized&&!selectionCount;
  $: guideHtml=guideOpen?renderGuide($language==='zh-CN'?'':'.en',$t('复制权限')):'';
@@ -153,7 +154,7 @@
  }
  function blank():OnlineSource{
   return {
-   id:'',name:desktopAccount?$t(name):'',connection:{platform,drive:false,app_id:'',address:''},
+   id:'',name:usesAccountLogin?$t(name):'',connection:{platform,drive:false,...(applicationIdentity?{user_access:false}:{}),app_id:'',address:''},
    resources:[],directory:'',schedule:'manual',daily_time:'09:00',paused:false,
    ...(apiPlatform?{api:{request:{method:'GET',url:'',query:[],headers:[],secret_header:'',body:null,allow_lan:false},records_path:'',fields:[],dedup_field:null,cleanup:null}}:{})
   };
@@ -191,7 +192,7 @@
  function resetApp(){
   cancelLogin();
   if(draft?.connection.user_access)draft={...draft,connection:{...draft.connection,user_access:false}};
-  enterSecret=false;resetConnection();
+  enterSecret=false;resetConnection(applicationIdentity);
  }
  function selectSchedule(value:string){if(draft&&Object.hasOwn(onlineSchedules,value))draft={...draft,schedule:value as OnlineSchedule};}
  function toggle(item:OnlineResource,checked:boolean){
@@ -284,11 +285,11 @@
     <label>{$t('连接名称')}<input bind:value={draft.name} placeholder={$t(name)} maxlength="100" /></label>
     {#if usesAccountLogin}
      <label>{$t('导入类型')}<select value={draft.connection.drive?'drive':'wiki'} disabled={!!draft.id} onchange={event=>selectImportType(event.currentTarget.value==='drive')}><option value="wiki">{$t('知识库')}</option><option value="drive">{$t('云盘')}</option></select></label>
-     {#if !webAccount}<label>App ID<input bind:value={draft.connection.app_id} oninput={resetApp} autocomplete="off" /></label>{/if}
+     <label>App ID<input bind:value={draft.connection.app_id} disabled={applicationIdentity&&accountAuthorized} oninput={resetApp} autocomplete="off" /></label>
     {/if}
     {#if repository}<label>{$t(github?'GitHub 仓库链接':'GitLab 项目链接')}<input bind:value={draft.connection.address} disabled={!!draft.id} oninput={()=>resetConnection(true)} onblur={normalizeGithubAddress} placeholder={github?'https://github.com/owner/repo':'https://gitlab.com/group/project'} autocomplete="off" /></label>{/if}
     {#if dingtalk||ima}<label>Client ID<input bind:value={draft.connection.app_id} oninput={()=>resetConnection(true)} autocomplete="off" /></label>{/if}
-    {#if platform!=='rss'&&!webAccount&&(!desktopAccount||!accountAuthorized||enterSecret)}<label>{usesAccountLogin?'App Secret':repository?$t('访问令牌（选填）'):dingtalk?'Client Secret':ima?'API Key':'API Token'}<input type="password" bind:value={secret} oninput={()=>{if(!desktopAccount)resetConnection();}} placeholder={draft.id&&!desktopAccount?$t('留空保留已有凭据'):''} autocomplete="off" /></label>{/if}
+    {#if platform!=='rss'&&(!applicationIdentity||!accountAuthorized)&&(!desktopAccount||!accountAuthorized||enterSecret)}<label>{usesAccountLogin?'App Secret':repository?$t('访问令牌（选填）'):dingtalk?'Client Secret':ima?'API Key':'API Token'}<input type="password" bind:value={secret} oninput={()=>{if(!desktopAccount)resetConnection(applicationIdentity);}} placeholder={draft.id&&!desktopAccount?$t('留空保留已有凭据'):''} autocomplete="off" /></label>{/if}
     {#if dingtalk}<label>{$t('操作人 Union ID')}<input bind:value={draft.connection.address} oninput={()=>resetConnection(true)} autocomplete="off" /></label>{/if}
     {#if desktopAccount}
      {#if !accountAuthorized&&!authorizing}<p class="secondary">{$t(draft.connection.drive?accountCopy.drive:accountCopy.wiki)}</p>{/if}
@@ -300,8 +301,11 @@
        {#if accountAuthorized}<Button.Root class="text-button" onclick={()=>browse([])}>{$t(draft.connection.drive?'浏览云盘文件夹':'浏览知识库')}</Button.Root>{/if}
       {/if}
      </div>
-    {:else if webAccount}<p class="secondary">{$t(accountCopy.desktop)}</p>{/if}
-    {#if (draft.connection.drive&&!webAccount&&(!desktopAccount||accountAuthorized))||platform==='rss'}<label>{$t(draft.connection.drive?'云盘文件夹链接或标识':'订阅地址')}<input bind:value={draft.connection.address} oninput={()=>resetConnection(!desktopAccount)} onkeydown={platform==='rss'?rssAddressKeydown:undefined} placeholder={platform==='rss'?rssExample:'https://…/drive/folder/…'} autocomplete="off" /></label>{/if}
+    {:else if applicationIdentity}
+     <p class="secondary">{$t(accountAuthorized?'此连接使用个人账号授权。请新增企业自建应用连接。':'使用企业自建应用身份读取资料，无需个人账号授权。请开通应用身份的只读权限，并将应用加入目标知识库或授予云盘文件夹阅读权限。')}</p>
+     <Button.Root class="outline" disabled={!canBrowse} onclick={()=>browse([])}>{$t('测试连接')}</Button.Root>
+    {/if}
+    {#if (draft.connection.drive&&(!desktopAccount||accountAuthorized))||platform==='rss'}<label>{$t(draft.connection.drive?'云盘文件夹链接或标识':'订阅地址')}<input bind:value={draft.connection.address} oninput={()=>resetConnection(!desktopAccount)} onkeydown={platform==='rss'?rssAddressKeydown:undefined} placeholder={platform==='rss'?rssExample:'https://…/drive/folder/…'} autocomplete="off" /></label>{/if}
     {#if platform!=='feishu'&&platform!=='lark'}
     <p class="secondary">{$t(help[platform].text)} {#if help[platform].url}<Button.Root class="text-button" onclick={()=>{void api('open_external_link',{url:help[platform].url}).catch(e=>error=String(e));}}>{$t('打开平台设置')}</Button.Root>{/if}</p>
     <Button.Root class="outline" disabled={!canBrowse} onclick={()=>browse([])}>{$t(repository?'浏览分支':'测试连接')}</Button.Root>
@@ -386,7 +390,7 @@
   {:else if history}<Button.Root class="outline" onclick={()=>history=null}>{$t('返回')}</Button.Root>
   {:else if draft}
    <Button.Root class="outline" disabled={busy} onclick={()=>{cancelLogin();draft=null;secret='';error='';}}>{$t('取消')}</Button.Root>
-   <Button.Root class="primary" disabled={busy||authorizing||(apiPlatform?!apiReady:(!saveConnectionOnly&&(!tested||!selectionCount)))||!connectionName||(draft.schedule==='daily'&&!draft.daily_time)||webAccount||(desktopAccount&&!accountAuthorized)} onclick={save}>{$t(saveConnectionOnly?'保存连接':draft.resources.length?'保存':'保存并导入')}</Button.Root>
+   <Button.Root class="primary" disabled={busy||authorizing||(apiPlatform?!apiReady:(!saveConnectionOnly&&(!tested||!selectionCount)))||!connectionName||(draft.schedule==='daily'&&!draft.daily_time)||(applicationIdentity&&accountAuthorized)||(desktopAccount&&!accountAuthorized)} onclick={save}>{$t(saveConnectionOnly?'保存连接':draft.resources.length?'保存':'保存并导入')}</Button.Root>
   {:else}<Button.Root class="outline" disabled={busy||loading} onclick={onClose}>{$t('完成')}</Button.Root><Button.Root class="primary" disabled={busy||loading} onclick={()=>edit(blank())}>{$t('添加连接')}</Button.Root>{/if}
  </footer>
 </Modal>

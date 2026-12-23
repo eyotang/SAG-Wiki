@@ -7,7 +7,32 @@ Lark is a workplace collaboration platform. Its knowledge bases organize team do
 
 This fork reads modern documents (`docx`) through the document-block API and does not request document-export permissions. Legacy documents (`doc`) and online spreadsheets (`sheet`) are skipped in both knowledge bases and Drive. Modern subpages under a skipped knowledge-base node are still imported.
 
-For an existing connection, remove the previously granted document-export scope in the app console, publish the updated permissions, and revoke the old authorization before authorizing again with this build. Previously imported local copies are not automatically deleted. Feishu/Lark account authorization still requires the desktop app.
+For an existing connection, remove the previously granted document-export scope in the app console, publish the updated permissions, and revoke the old authorization before authorizing again with this build. Previously imported local copies are not automatically deleted. The web app uses a custom application identity; personal-account OAuth remains available in the desktop app.
+
+**Web / Docker: custom application identity**
+
+1. Create a custom app in the platform developer console and import the JSON below under **Application scopes**, then publish the app and complete the required approval. Do not enable document-export permissions. User scopes and OAuth redirect URLs are not needed for this mode.
+2. Enable the app bot and have the knowledge-base administrator grant it access to the target knowledge base. For Drive, grant the application read access to the target folder and its documents. A user's own access does not grant access to the application.
+3. In the SAG web app, open **Settings → Data sources → Lark**. Enter the App ID and App Secret. For Drive, also enter the folder link or token.
+4. Select **Test connection**, choose the knowledge bases/pages or folders to import, then select **Save and import**. Set a sync schedule as needed. An empty list usually means the application has not been granted access to the source.
+5. Reopening a saved connection leaves App Secret blank. Leave it blank to keep the saved secret; changing App ID requires entering the corresponding secret again. Existing personal-account connections cannot be edited into application connections: add a new connection instead.
+
+```json
+{
+  "scopes": {
+    "tenant": [
+      "wiki:wiki:readonly",
+      "docx:document:readonly",
+      "drive:drive:readonly"
+    ],
+    "user": []
+  }
+}
+```
+
+![Custom application settings in the web app](/images/product-source-lark-app-en.png)
+
+**Desktop: personal-account OAuth (optional)**
 
 1. Create or open a **Custom App** in the [Lark Developer Console](https://open.larksuite.com/app). Copy the permissions JSON below for your import type.
 2. In **Permissions & Scopes → Batch import/export → Import**, paste the JSON and confirm the permissions appear under **User scopes**.

@@ -1,0 +1,69 @@
+// @vitest-environment happy-dom
+import {afterEach,expect,it,vi} from 'vitest';
+import {mount,tick,unmount} from 'svelte';
+import OnlineImport from '../src/components/OnlineImport.svelte';
+
+const {api}=vi.hoisted(()=>({api:vi.fn()}));
+vi.mock('../src/lib/api',()=>({api}));
+vi.mock('../src/lib/web-connection',()=>({web:true,copyText:vi.fn()}));
+vi.mock('@tauri-apps/plugin-dialog',()=>({open:vi.fn()}));
+let mounted:ReturnType<typeof mount>|undefined;
+afterEach(async()=>{if(mounted)await unmount(mounted);mounted=undefined;document.body.innerHTML='';vi.resetAllMocks();});
+
+function button(text:string){return [...document.querySelectorAll<HTMLButtonElement>('button')].find(b=>b.textContent?.trim()===text)!;}
+function input(text:string){return [...document.querySelectorAll('label')].find(l=>l.textContent?.trim()===text)?.querySelector('input')!;}
+async function fill(label:string,value:string){const field=input(label);field.value=value;field.dispatchEvent(new Event('input',{bubbles:true}));await tick();}
+
+it.each(['feishu','lark'] as const)('configures %s in the browser with application credentials and no OAuth',async platform=>{
+ api.mockImplementation(async(_command,{action})=>{
+  if(action.action==='list')return {sources:[],documents:'/Documents'};
+  if(action.action==='browse')return {items:[{id:'wiki:team',title:'Team wiki',expandable:false}],cursor:null};
+  if(action.action==='save')return {...action.source,id:'saved'};
+  throw new Error(`Unexpected action: ${action.action}`);
+ });
+ mounted=mount(OnlineImport,{target:document.body,props:{platform,onClose:vi.fn(),onImported:vi.fn(),onNotionZip:vi.fn()}});
+ await vi.waitFor(()=>expect(input('App ID')).toBeDefined());
+ expect(document.body.textContent).toContain('使用企业自建应用身份读取资料');
+ expect(button('测试连接').disabled).toBe(true);
+ await fill('App ID','application-id');
+ await fill('App Secret','fixture-secret');
+ expect(button('测试连接').disabled).toBe(false);
+ button('测试连接').click();
+ await vi.waitFor(()=>expect(input('Team wiki')).toBeDefined());
+ expect(button('保存并导入').disabled).toBe(true);
+ input('Team wiki').click();await tick();
+ button('保存并导入').click();
+ await vi.waitFor(()=>expect(api).toHaveBeenCalledWith('online_import',{action:expect.objectContaining({
+  action:'save',secret:'fixture-secret',source:expect.objectContaining({resources:['wiki:team'],connection:expect.objectContaining({platform,app_id:'application-id',user_access:false})}),
+ })}));
+ expect(api.mock.calls.some(([,args])=>args?.action?.action==='account_login')).toBe(false);
+});
+
+it('requires a Drive folder and invalidates selection when application credentials change',async()=>{
+ api.mockImplementation(async(_command,{action})=>action.action==='list'?{sources:[],documents:'/Documents'}:{items:[{id:'drive:folder',title:'Team folder',expandable:false}],cursor:null});
+ mounted=mount(OnlineImport,{target:document.body,props:{platform:'feishu',onClose:vi.fn(),onImported:vi.fn(),onNotionZip:vi.fn()}});
+ await vi.waitFor(()=>expect(input('App ID')).toBeDefined());
+ const type=[...document.querySelectorAll('select')].find(s=>s.options[1]?.text==='云盘')!;
+ type.value='drive';type.dispatchEvent(new Event('change',{bubbles:true}));await tick();
+ await fill('App ID','application-id');await fill('App Secret','fixture-secret');
+ expect(button('测试连接').disabled).toBe(true);
+ await fill('云盘文件夹链接或标识','folder');
+ button('测试连接').click();
+ await vi.waitFor(()=>expect(input('Team folder')).toBeDefined());
+ input('Team folder').click();await tick();
+ expect(button('保存并导入').disabled).toBe(false);
+ await fill('App ID','another-application');
+ expect(input('Team folder')).toBeUndefined();
+ expect(button('保存并导入').disabled).toBe(true);
+});
+
+it('reopens a saved application without exposing its secret',async()=>{
+ const source={id:'saved',name:'Team',directory:'/Documents/team',connection:{platform:'feishu',app_id:'application-id',drive:false,user_access:false,address:''},resources:['wiki:team'],schedule:'manual',daily_time:'09:00',paused:false};
+ api.mockImplementation(async()=>({sources:[{source,running:false}],documents:'/Documents'}));
+ mounted=mount(OnlineImport,{target:document.body,props:{platform:'feishu',onClose:vi.fn(),onImported:vi.fn(),onNotionZip:vi.fn()}});
+ await vi.waitFor(()=>expect(button('配置')).toBeDefined());
+ button('配置').click();await tick();
+ expect(input('App Secret').value).toBe('');
+ expect(input('App Secret').placeholder).toBe('留空保留已有凭据');
+ expect(button('测试连接').disabled).toBe(false);
+});

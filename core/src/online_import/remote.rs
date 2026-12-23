@@ -441,24 +441,23 @@ impl Remote {
             remote.token = remote.dingtalk_token().await?;
         }
         if matches!(platform, Platform::Feishu | Platform::Lark) && !remote.connection.user_access {
-            ensure!(!remote.connection.app_id.is_empty(), "请填写 App ID");
-            let url = format!(
-                "{}/open-apis/auth/v3/tenant_access_token/internal",
-                remote.origin()
-            );
-            let response = request(
-                remote
-                    .http
-                    .post(url)
-                    .json(&json!({"app_id":remote.connection.app_id,"app_secret":remote.token})),
-                remote.account_request(),
-            )
-            .await?;
-            let body = remote.json_body(response).await?;
-            ensure!(body["code"].as_i64() == Some(0), "飞书或 Lark 应用授权失败");
-            remote.token = value(&body, "tenant_access_token")?.into();
+            remote.token = remote.application_token().await?;
         }
         Ok(remote)
+    }
+
+    /// Exchange custom-app credentials for a tenant token without user OAuth or export scopes.
+    async fn application_token(&self) -> Result<String> {
+        ensure!(!self.connection.app_id.is_empty(), "请填写 App ID");
+        let response = request(
+            self.http
+                .post(format!("{}/open-apis/auth/v3/tenant_access_token/internal", self.origin()))
+                .json(&json!({"app_id":self.connection.app_id,"app_secret":self.token})),
+            self.account_request(),
+        ).await?;
+        let body = self.json_body(response).await?;
+        ensure!(body["code"].as_i64() == Some(0), "飞书或 Lark 应用授权失败");
+        Ok(value(&body, "tenant_access_token")?.into())
     }
 
     fn origin(&self) -> &str {
@@ -1807,6 +1806,16 @@ mod tests {
                     assert!(count > 0);
                     request.extend_from_slice(&chunk[..count]);
                 }
+                let header_end = request.windows(4).position(|bytes| bytes == b"\r\n\r\n").unwrap() + 4;
+                let content_length = String::from_utf8_lossy(&request[..header_end]).lines()
+                    .find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:")
+                        .and_then(|length| length.trim().parse::<usize>().ok()))
+                    .unwrap_or(0);
+                while request.len() < header_end + content_length {
+                    let count = socket.read(&mut chunk).await.unwrap();
+                    assert!(count > 0);
+                    request.extend_from_slice(&chunk[..count]);
+                }
                 let request = String::from_utf8_lossy(&request);
                 assert!(
                     request.lines().next().unwrap().contains(expected),
@@ -1819,7 +1828,13 @@ mod tests {
                     Platform::Ima => "ima-openapi-apikey: fixture-secret",
                     _ => "authorization: bearer fixture-secret",
                 };
-                assert!(request.to_ascii_lowercase().contains(header));
+                if expected.contains("/auth/v3/tenant_access_token/internal") {
+                    assert!(!request.to_ascii_lowercase().contains("authorization:"));
+                    let payload: Value = serde_json::from_str(&request[header_end..]).unwrap();
+                    assert_eq!(payload, json!({"app_id":"test-application","app_secret":"fixture-secret"}));
+                } else {
+                    assert!(request.to_ascii_lowercase().contains(header));
+                }
                 let body = body.to_string();
                 let response=format!("HTTP/1.1 {status}\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
                 socket.write_all(response.as_bytes()).await.unwrap();
@@ -1844,6 +1859,31 @@ mod tests {
             test_origin,
         };
         (remote, handler)
+    }
+
+    #[tokio::test]
+    async fn application_credentials_exchange_for_a_tenant_token_without_oauth() {
+        for platform in [Platform::Feishu, Platform::Lark] {
+            for response in [
+                json!({"code":0,"tenant_access_token":"fixture-tenant-token","expire":7200}),
+                json!({"code":10003,"msg":"invalid app secret"}),
+                json!({"code":0}),
+            ] {
+                let success = response.get("tenant_access_token").is_some();
+                let (mut remote, handler) = fixture(platform, false, vec![
+                    ("POST /open-apis/auth/v3/tenant_access_token/internal", response),
+                ]).await;
+                remote.connection.app_id = "test-application".into();
+                let token = remote.application_token().await;
+                if success {
+                    assert_eq!(token.unwrap(), "fixture-tenant-token");
+                } else {
+                    let error = token.unwrap_err().to_string();
+                    assert!(!error.contains("fixture-secret"));
+                }
+                handler.await.unwrap();
+            }
+        }
     }
 
     #[tokio::test]
