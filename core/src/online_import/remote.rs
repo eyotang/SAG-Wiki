@@ -184,6 +184,26 @@ pub(super) fn account_retry_after(headers: &HeaderMap) -> i64 {
         .unwrap_or(60)
 }
 
+/// Describe failed provider requests using only safe metadata, never response messages or credentials.
+fn account_failure(platform: Platform, path: &str, status: StatusCode, code: Option<i64>) -> String {
+    let provider = if platform == Platform::Lark { "Lark" } else { "飞书" };
+    let operation = if path == "/open-apis/auth/v3/tenant_access_token/internal" {
+        "获取企业应用令牌"
+    } else if path == "/open-apis/wiki/v2/spaces" {
+        "读取知识库列表"
+    } else if path.starts_with("/open-apis/wiki/") {
+        "读取知识库节点"
+    } else if path.starts_with("/open-apis/docx/") {
+        "读取新版文档"
+    } else if path.starts_with("/open-apis/drive/") {
+        "读取云盘资料"
+    } else {
+        "数据源请求"
+    };
+    let code = code.map(|code| format!("，错误码 {code}")).unwrap_or_default();
+    format!("{provider}{operation}失败（HTTP {}{code}）", status.as_u16())
+}
+
 async fn request(
     builder: reqwest::RequestBuilder,
     account: Option<(&AccountLimits, Platform, &str)>,
@@ -247,12 +267,16 @@ async fn request(
                 let status = response.status();
                 if let Some((limits, platform, app_id)) = account.filter(|_| status.is_client_error()) {
                     let retry_after = account_retry_after(response.headers());
+                    let path = response.url().path().to_owned();
                     let code = bounded_body(response, 64 * 1024)
                         .await
                         .ok()
                         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
                         .and_then(|value| value["code"].as_i64());
                     limits.check_response(platform, app_id, status, retry_after, code)?;
+                    if !matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                        bail!("{}", account_failure(platform, &path, status, code));
+                    }
                 }
                 if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
                     bail!("授权失败或无权读取该资源");
@@ -1883,6 +1907,34 @@ mod tests {
                 }
                 handler.await.unwrap();
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn application_http_400_reports_the_stage_and_code_without_secrets() {
+        for platform in [Platform::Feishu, Platform::Lark] {
+            let (mut remote, handler) = fixture_http(platform, false, vec![
+                ("POST /open-apis/auth/v3/tenant_access_token/internal", "400 Bad Request", "",
+                    json!({"code":10003,"msg":"fixture-secret","app_secret":"fixture-secret","tenant_access_token":"sensitive-token"})),
+            ]).await;
+            remote.connection.app_id = "test-application".into();
+            let error = remote.application_token().await.unwrap_err().to_string();
+            assert!(error.contains("获取企业应用令牌"));
+            assert!(error.contains("HTTP 400"));
+            assert!(error.contains("10003"));
+            assert!(!error.contains("fixture-secret"));
+            assert!(!error.contains("sensitive-token"));
+            handler.await.unwrap();
+
+            let (remote, handler) = fixture_http(platform, false, vec![
+                ("GET /open-apis/wiki/v2/spaces?", "400 Bad Request", "",
+                    json!({"code":99991672,"msg":"sensitive-token"})),
+            ]).await;
+            let error = remote.browse(None, None).await.err().unwrap().to_string();
+            assert!(error.contains("读取知识库列表"));
+            assert!(error.contains("99991672"));
+            assert!(!error.contains("sensitive-token"));
+            handler.await.unwrap();
         }
     }
 

@@ -32,6 +32,8 @@ For an existing connection, remove the previously granted document-export scope 
 
 ![Custom application settings in the web app](/images/product-source-lark-app-en.png)
 
+When a request returns HTTP 400, the error identifies the failed step and the provider error code, if present. Check App ID and App Secret for a token-exchange failure; check application scopes, publication/approval, and source access for a knowledge-base or Drive read failure. Error details never include the response body or credentials.
+
 **Desktop: personal-account OAuth (optional)**
 
 1. Create or open a **Custom App** in the [Lark Developer Console](https://open.larksuite.com/app). Copy the permissions JSON below for your import type.
