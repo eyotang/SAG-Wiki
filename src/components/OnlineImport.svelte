@@ -58,11 +58,11 @@
  let apiReady=false,webRoots:Root[]=[];
  let tested=false,page:OnlinePage|null=null,parents:OnlineResource[]=[],selected:Record<string,string>={};
  const browsedPages=new Map<string|undefined,OnlinePage>();
- let history:OnlineReport[]|null=null,historyName='',removeId:string|null=null;
+ let history:OnlineReport[]|null=null,historyName='',historyId='',removeId:string|null=null;
  let guideOpen=false,guideArticle:HTMLElement|null=null,guideButton:HTMLButtonElement|null=null,guideCopyError='';
  let seenFinished=new Map<string,number>();
  let firstImportId='';
- let refreshing=false;
+ let refreshing=false,historyRefreshing=false;
  let disposed=false;
  let loginSession='',authorizing=false,enterSecret=false,loginTimer:ReturnType<typeof setTimeout>|undefined;
  $: accountAuthorized=!!draft?.connection.user_access;
@@ -185,7 +185,16 @@
    if(initial&&!list.sources.length&&platform!=='notion')edit(blank());
   }catch(e){if(!disposed)error=String(e);}finally{loading=false;refreshing=false;}
  }
- onMount(()=>{void refresh(true);const timer=setInterval(()=>{if(!busy&&!draft&&!history)void refresh();},1500);return()=>{disposed=true;clearInterval(timer);cancelLogin();};});
+ async function refreshHistory(){
+  if(historyRefreshing||!history||!historyId)return;
+  const id=historyId;historyRefreshing=true;
+  try{
+   const rows=await call<OnlineReport[]>({action:'history',id});
+   if(!disposed&&history&&historyId===id){history=rows;error='';}
+  }catch(e){if(!disposed&&history&&historyId===id)error=String(e);}
+  finally{historyRefreshing=false;}
+ }
+ onMount(()=>{void refresh(true);const timer=setInterval(()=>{if(!busy&&!draft&&!guideOpen){if(history)void refreshHistory();else void refresh();}},1500);return()=>{disposed=true;clearInterval(timer);cancelLogin();};});
  function edit(source:OnlineSource){cancelLogin();resetConnection();apiReady=false;draft=structuredClone(source);secret='';enterSecret=false;tested=!!source.id;selected=Object.fromEntries(source.resources.map(id=>[id,id]));error='';}
  function resetConnection(clear=false){tested=false;page=null;parents=[];browsedPages.clear();if(clear)selected={};}
  function selectImportType(drive:boolean){cancelLogin();enterSecret=false;if(draft)draft={...draft,connection:{...draft.connection,drive,user_access:false,address:''}};resetConnection(true);}
@@ -255,7 +264,7 @@
   catch(e){error=String(e);}finally{busy=false;}
  }
  async function operate(action:Record<string,unknown>){busy=true;error='';try{await call(action);removeId=null;await refresh();}catch(e){error=String(e);}finally{busy=false;}}
- async function showHistory(source:OnlineSource){busy=true;error='';try{history=await call<OnlineReport[]>({action:'history',id:source.id});historyName=source.name;}catch(e){error=String(e);}finally{busy=false;}}
+ async function showHistory(source:OnlineSource){busy=true;error='';try{history=await call<OnlineReport[]>({action:'history',id:source.id});historyName=source.name;historyId=source.id;}catch(e){error=String(e);}finally{busy=false;}}
  function date(value:number|null){return value?new Intl.DateTimeFormat($language,{dateStyle:'short',timeStyle:'short'}).format(value*1000):'—';}
 </script>
 
@@ -391,7 +400,7 @@
  </div>
  <footer>
   {#if guideOpen}<Button.Root class="outline" onclick={()=>showGuide(false)}>{$t('返回')}</Button.Root>
-  {:else if history}<Button.Root class="outline" onclick={()=>history=null}>{$t('返回')}</Button.Root>
+  {:else if history}<Button.Root class="outline" onclick={()=>{history=null;historyId='';}}>{$t('返回')}</Button.Root>
   {:else if draft}
    <Button.Root class="outline" disabled={busy} onclick={()=>{cancelLogin();draft=null;secret='';error='';}}>{$t('取消')}</Button.Root>
    <Button.Root class="primary" disabled={busy||authorizing||(apiPlatform?!apiReady:(!saveConnectionOnly&&(!tested||!selectionCount)))||!connectionName||(draft.schedule==='daily'&&!draft.daily_time)||(applicationIdentity&&accountAuthorized)||(desktopAccount&&!accountAuthorized)} onclick={save}>{$t(saveConnectionOnly?'保存连接':draft.resources.length?'保存':'保存并导入')}</Button.Root>

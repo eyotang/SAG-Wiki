@@ -44,6 +44,16 @@ pub(super) struct Item {
     pub(super) inline: Option<String>,
 }
 
+#[derive(Debug)]
+pub(super) struct EmptyDocument;
+
+impl std::fmt::Display for EmptyDocument {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("空文档已跳过")
+    }
+}
+impl std::error::Error for EmptyDocument {}
+
 pub(super) struct Content {
     pub bytes: Vec<u8>,
     pub extension: String,
@@ -784,7 +794,7 @@ impl Remote {
                 let token = id_part(value(node, "node_token")?)?;
                 items.push(Resource {
                     id: format!("wiki:{space}:{token}"),
-                    title: value(node, "title")?.into(),
+                    title: wiki_title(node)?,
                     expandable: node["has_child"] == true,
                 });
                 None
@@ -814,7 +824,7 @@ impl Remote {
                 for row in rows {
                     items.push(Resource {
                         id: format!("wiki:{space}:{}", value(&row, "node_token")?),
-                        title: value(&row, "title")?.into(),
+                        title: wiki_title(&row)?,
                         expandable: row["has_child"] == true,
                     });
                 }
@@ -1001,7 +1011,7 @@ impl Remote {
                 for row in self.feishu_all(&path, &query, "items").await? {
                     if row["has_child"] == true {
                         let mut path = folders.clone();
-                        path.push(value(&row, "title")?.into());
+                        path.push(wiki_title(&row)?);
                         pending
                             .push((format!("wiki:{space}:{}", value(&row, "node_token")?), path));
                     }
@@ -1029,7 +1039,7 @@ impl Remote {
         };
         Ok(Some(Item {
             id: value(row, if drive { "token" } else { "obj_token" })?.into(),
-            title: value(row, if drive { "name" } else { "title" })?.into(),
+            title: if drive { value(row, "name")?.into() } else { wiki_title(row)? },
             version: row[if drive {
                 "modified_time"
             } else {
@@ -1245,6 +1255,12 @@ impl Remote {
                 "items",
             )
             .await?;
+        if is_blank_docx(&blocks) {
+            // Validate the block graph before treating a response as an empty document.
+            if render_docx(&blocks, &HashMap::new())?.trim().is_empty() {
+                return Err(EmptyDocument.into());
+            }
+        }
         let mut assets = vec![];
         let mut names = HashMap::new();
         let mut total = 0;
@@ -1344,6 +1360,15 @@ fn append_books(out: &mut Vec<Resource>, repos: Vec<Value>) -> Result<()> {
     Ok(())
 }
 
+// A missing display title must not discard a whole otherwise readable subtree.
+// Keep IDs required: fallback names neither infer content nor grant access.
+fn wiki_title(node: &Value) -> Result<String> {
+    if let Some(title) = node["title"].as_str().filter(|title| !title.trim().is_empty()) {
+        return Ok(title.into());
+    }
+    Ok(format!("未命名页面-{}", id_part(value(node, "node_token")?)?))
+}
+
 fn wiki_parts(resource: &str) -> Result<(&str, Option<&str>)> {
     let resource = resource.strip_prefix("wiki:").context("知识库标识无效")?;
     if let Some((space, node)) = resource.split_once(':') {
@@ -1393,6 +1418,22 @@ fn rich(block: &Value) -> String {
             text
         })
         .collect()
+}
+
+// Only positively identified blank plain-text documents may be skipped.
+// Media, rich elements, unknown block types, and malformed responses stay nonblank.
+fn is_blank_docx(blocks: &[Value]) -> bool {
+    blocks.iter().any(|block| block["block_type"] == 1)
+        && blocks.iter().all(|block| match block["block_type"].as_u64() {
+            Some(1) => true,
+            Some(2) => block["text"]["elements"].as_array().is_some_and(|elements| {
+                elements.iter().all(|element| {
+                    element.as_object().is_some_and(|fields| fields.len() == 1)
+                        && element["text_run"]["content"].as_str().is_some_and(|text| text.trim().is_empty())
+                })
+            }),
+            _ => false,
+        })
 }
 
 fn render_docx(blocks: &[Value], assets: &HashMap<String, String>) -> Result<String> {
@@ -2179,6 +2220,142 @@ mod tests {
             let items = remote.items(&root.items[0].id).await.unwrap();
             assert_eq!(items.len(), 2);
             handler.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn wiki_missing_titles_do_not_abort_browsing_or_subtree_import() {
+        for platform in [Platform::Feishu, Platform::Lark] {
+            for title in [None, Some(Value::Null), Some(json!("")), Some(json!("  "))] {
+                let mut root = json!({"space_id":"space","node_token":"allowed","obj_token":"rootdoc",
+                    "obj_type":"docx","has_child":true});
+                let mut group = json!({"node_token":"group","obj_token":"legacy",
+                    "obj_type":"doc","has_child":true});
+                let mut leaf = json!({"node_token":"leaf","obj_token":"leafdoc",
+                    "obj_type":"docx","has_child":false});
+                if let Some(title) = title {
+                    for node in [&mut root, &mut group, &mut leaf] { node["title"] = title.clone(); }
+                }
+                let (mut remote, handler) = fixture(platform, false, vec![
+                    ("GET /open-apis/wiki/v2/spaces/get_node?token=allowed", json!({"code":0,"data":{"node":root}})),
+                    ("parent_node_token=allowed", json!({"code":0,"data":{"items":[group]}})),
+                    ("GET /open-apis/wiki/v2/spaces/get_node?token=allowed", json!({"code":0,"data":{"node":root}})),
+                    ("parent_node_token=allowed", json!({"code":0,"data":{"items":[group]}})),
+                    ("parent_node_token=group", json!({"code":0,"data":{"items":[leaf]}})),
+                ]).await;
+                remote.connection.address = "allowed".into();
+                let page = remote.browse(None, None).await.unwrap();
+                assert_eq!(page.items[0].title, "未命名页面-allowed");
+                let children = remote.browse(Some(&page.items[0].id), None).await.unwrap();
+                assert_eq!(children.items[0].title, "未命名页面-group");
+                let items = remote.items(&page.items[0].id).await.unwrap();
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[0].title, "未命名页面-allowed");
+                assert_eq!(items[1].title, "未命名页面-leaf");
+                assert_eq!(items[1].folders, ["未命名页面-group"]);
+                handler.await.unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn blank_docx_requires_known_blank_text_and_a_page_root() {
+        let root = json!({"block_id":"page","block_type":1});
+        assert!(is_blank_docx(&[root.clone()]));
+        assert!(!is_blank_docx(&[]));
+        for block in [
+            json!({"block_type":27,"image":{"token":"image"}}),
+            json!({"block_type":23,"file":{"token":"attachment"}}),
+            json!({"block_type":999}),
+            json!({"block_type":2,"text":{"elements":[{"mention_doc":{"token":"document"}}]}}),
+            json!({"block_type":2,"text":{"elements":[{"text_run":{"content":"body"}}]}}),
+            json!({"block_type":2}),
+        ] {
+            assert!(!is_blank_docx(&[root.clone(),block]));
+        }
+    }
+
+    #[tokio::test]
+    async fn wiki_sync_skips_empty_pages_and_keeps_untitled_content_and_media() {
+        use super::super::{sync, Report};
+        use sag_protocol::online_import::{Schedule, Source};
+        for platform in [Platform::Feishu, Platform::Lark] {
+            for only_empty in [true, false] {
+                let temp = tempfile::tempdir().unwrap();
+                let service = crate::service::Service::open(temp.path().join("data")).unwrap();
+                let documents = temp.path().join("Documents");
+                let directory = documents.join("sag-wiki/data-sources/feishu/fixture");
+                let node = |token: &str, children: bool| json!({"node_token":token,"obj_token":token,
+                    "obj_type":"docx","has_child":children});
+                let blank = json!({"code":0,"data":{"items":[
+                    {"block_id":"page","block_type":1,"children":["blank"]},
+                    {"block_id":"blank","block_type":2,"text":{"elements":[{"text_run":{"content":" \n\t"}}]}}
+                ]}});
+                let mut routes = vec![("get_node?token=root",json!({"code":0,"data":{"node":node("root",!only_empty)}}))];
+                if !only_empty {
+                    routes.push(("parent_node_token=root",json!({"code":0,"data":{"items":[
+                        node("empty",false),node("text",false),node("image",false),node("attachment",false)
+                    ]}})));
+                }
+                routes.push(("/documents/root/blocks",blank.clone()));
+                if !only_empty {
+                    routes.extend([
+                        ("/documents/empty/blocks",blank.clone()),
+                        ("/documents/text/blocks",json!({"code":0,"data":{"items":[
+                            {"block_id":"page","block_type":1,"children":["text"]},
+                            {"block_id":"text","block_type":2,"text":{"elements":[{"text_run":{"content":"Keep untitled content"}}]}}
+                        ]}})),
+                        ("/documents/image/blocks",json!({"code":0,"data":{"items":[
+                            {"block_id":"page","block_type":1,"children":["image"]},
+                            {"block_id":"image","block_type":27,"image":{"token":"picture"}}
+                        ]}})),
+                        ("/medias/picture/download",json!({"fixture":"image"})),
+                        ("/documents/attachment/blocks",json!({"code":0,"data":{"items":[
+                            {"block_id":"page","block_type":1,"children":["file"]},
+                            {"block_id":"file","block_type":23,"file":{"token":"attached","name":"example.pdf"}}
+                        ]}})),
+                        ("/medias/attached/download",json!({"fixture":"attachment"})),
+                    ]);
+                }
+                let (remote, handler) = fixture(platform,false,routes).await;
+                let source = Source {
+                    id:"fixture".into(),name:"Fixture".into(),connection:remote.connection.clone(),
+                    resources:vec!["wiki:space:root".into()],directory:directory.to_string_lossy().into(),
+                    schedule:Schedule::Manual,daily_time:"09:00".into(),paused:false,api:None,
+                };
+                service.store.connection().execute("INSERT INTO online_sources(id,config) VALUES(?1,?2)",
+                    rusqlite::params![source.id,serde_json::to_string(&source).unwrap()]).unwrap();
+                let mut report = Report::default();
+                sync(&service,&source,1,None,&mut report,&remote,Some(&documents)).await.unwrap();
+                handler.await.unwrap();
+                assert_eq!(report.failed,0);
+                assert_eq!(report.skipped,if only_empty {1} else {2});
+                assert_eq!(report.imported,if only_empty {0} else {3});
+                if only_empty { assert!(!directory.exists()); }
+                else {
+                    let paths = std::fs::read_dir(&directory).unwrap().map(|entry|entry.unwrap().path())
+                        .filter(|path|path.extension().is_some_and(|ext|ext=="md")).collect::<Vec<_>>();
+                    assert_eq!(paths.len(),3);
+                    assert!(paths.iter().all(|path|path.file_name().unwrap().to_string_lossy().starts_with("未命名页面-")));
+                    assert!(paths.iter().any(|path|std::fs::read_to_string(path).unwrap().contains("Keep untitled content")));
+                    // Becoming blank later must not delete or overwrite a local copy.
+                    let existing = paths.iter().find(|path|std::fs::read_to_string(path).unwrap().contains("Keep untitled content")).unwrap();
+                    let before = std::fs::read(existing).unwrap();
+                    let (blank_remote, blank_handler) = fixture(platform,false,vec![
+                        ("get_node?token=text",json!({"code":0,"data":{"node":node("text",false)}})),
+                        ("/documents/text/blocks",blank.clone()),
+                    ]).await;
+                    let mut next_source = source.clone();
+                    next_source.resources = vec!["wiki:space:text".into()];
+                    let mut next_report = Report::default();
+                    sync(&service,&next_source,1,None,&mut next_report,&blank_remote,Some(&documents)).await.unwrap();
+                    blank_handler.await.unwrap();
+                    assert_eq!(next_report.skipped,1);
+                    assert_eq!(next_report.failed,0);
+                    assert_eq!(std::fs::read(existing).unwrap(),before);
+                }
+                service.finish().await.unwrap();
+            }
         }
     }
 

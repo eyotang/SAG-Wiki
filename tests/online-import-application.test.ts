@@ -88,3 +88,28 @@ it('selects an authorized wiki directory by link without requiring a space listi
  expect(input('Authorized directory')).toBeUndefined();
  expect(button('保存并导入').disabled).toBe(true);
 });
+
+it('refreshes running sync history and stops updating the page after returning',async()=>{
+ vi.useFakeTimers();
+ try{
+  const source={id:'saved',name:'Team',directory:'/Documents/team',connection:{platform:'feishu',app_id:'application-id',drive:false,user_access:false,address:''},resources:['wiki:team'],schedule:'manual',daily_time:'09:00',paused:false};
+  const report=(finished:number|null,imported:number)=>({started:100,finished,result:{status:finished?'success':'running',imported,updated:0,skipped:0,conflicts:0,failed:0,issues:[]}});
+  let count=0;
+  api.mockImplementation(async(_command,{action})=>{
+   if(action.action==='list')return {sources:[{source,running:true,last:report(null,0)}],documents:'/Documents'};
+   if(action.action==='history')return [report(++count===1?null:200,count===1?0:3)];
+  });
+  mounted=mount(OnlineImport,{target:document.body,props:{platform:'feishu',onClose:vi.fn(),onImported:vi.fn(),onNotionZip:vi.fn()}});
+  await vi.waitFor(()=>expect(button('同步记录')).toBeDefined());
+  button('同步记录').click();
+  await vi.waitFor(()=>expect(document.body.textContent).toContain('新增 0'));
+  await vi.advanceTimersByTimeAsync(1500);await tick();
+  expect(document.body.textContent).toContain('新增 3');
+  expect(document.body.textContent).toContain('同步完成');
+  button('返回').click();await tick();
+  const previous=count;
+  await vi.advanceTimersByTimeAsync(1500);await tick();
+  expect(count).toBe(previous);
+  expect(document.body.textContent).not.toContain('新增 3');
+ }finally{vi.useRealTimers();}
+});

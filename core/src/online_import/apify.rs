@@ -588,7 +588,7 @@ fn write_page(
         let previous = tracked_item(&service.store, source, &item)?.map(|(_, files)| files);
         match install_content(&service.store, source, directory, &item, previous, content)? {
             Outcome::Conflict(_) => counts.conflicts += 1,
-            Outcome::Skipped => counts.skipped += 1,
+            Outcome::Skipped | Outcome::Empty => counts.skipped += 1,
             Outcome::Written {
                 path,
                 updated: existed,

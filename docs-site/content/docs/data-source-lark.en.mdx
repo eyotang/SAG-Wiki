@@ -36,6 +36,10 @@ If only a subtree is authorized, keep **Knowledge base** as the import type and 
 
 When a request returns HTTP 400, the error identifies the failed step and the provider error code, if present. Check App ID and App Secret for a token-exchange failure; check application scopes, publication/approval, and source access for a knowledge-base or Drive read failure. Error details never include the response body or credentials.
 
+Wiki nodes whose titles are missing, null, or blank use `未命名页面-<node_token>` as a stable fallback for display, filenames, and directory paths. Missing titles no longer abort subtree enumeration. Node IDs and resource types remain required, and reading content still requires the application’s normal resource permissions.
+
+After successfully reading and validating a modern document’s blocks, pages containing only an empty page and blank plain-text paragraphs count as **skipped** and create no local Markdown file. An empty parent page does not stop traversal of its children. Untitled documents containing text, images, or attachments are still imported with a fallback name. Unknown or unsupported block types are not assumed to be empty; read failures remain failures. Existing local copies are retained when a remote page becomes empty.
+
 **Desktop: personal-account OAuth (optional)**
 
 1. Create or open a **Custom App** in the [Lark Developer Console](https://open.larksuite.com/app). Copy the permissions JSON below for your import type.

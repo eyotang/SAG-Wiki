@@ -765,7 +765,7 @@ async fn sync(
             let outcome = sync_item(&service.store, source, remote, &directory, &item).await;
             let saved = matches!(&outcome, Ok(Outcome::Written { .. } | Outcome::Skipped));
             let written = match outcome {
-                Ok(Outcome::Skipped) => {
+                Ok(Outcome::Skipped | Outcome::Empty) => {
                     report.skipped += 1;
                     None
                 }
@@ -845,6 +845,7 @@ fn ensure_index_root(
 }
 
 enum Outcome {
+    Empty,
     Skipped,
     Conflict(String),
     Written { path: PathBuf, updated: bool },
@@ -934,7 +935,11 @@ async fn sync_item(
             return Ok(Outcome::Skipped);
         }
     }
-    let content = remote.fetch(item).await?;
+    let content = match remote.fetch(item).await {
+        Ok(content) => content,
+        Err(error) if error.is::<remote::EmptyDocument>() => return Ok(Outcome::Empty),
+        Err(error) => return Err(error),
+    };
     install_content(store, source, directory, item, tracked.map(|(_, files)| files), content)
 }
 

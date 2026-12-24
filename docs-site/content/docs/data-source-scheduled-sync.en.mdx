@@ -14,3 +14,7 @@ Set a frequency for each connection. Choose **Manual only**, **Every 30 minutes*
 You can pause the schedule per connection and still use **Sync now**. Each connection runs at most once to catch up after the service resumes.
 
 Files go into `sag-wiki/data-sources/<platform>/<connection>/` in the system Documents folder by default. You can change the destination when adding a connection. After import, expand **sag-wiki → data-sources** in the Files sidebar to find connections that use the default location. Sync skips unchanged items and preserves local edits when there is a conflict. Failed items can be retried. Removing a connection or deleting content at the source leaves local copies intact. SAG does not write changes back to the provider.
+
+While open, **Sync history** refreshes the displayed status, counters, and issues about every 1.5 seconds. During initial directory enumeration, counts may remain zero until documents begin processing. Returning to the connection list stops history requests; closing the dialog stops its refresh timer. **Skipped** includes unchanged documents and confirmed blank modern Feishu/Lark pages; legacy documents and spreadsheets excluded during enumeration are not counted.
+
+![Automatically refreshed sync history](/images/product-source-sync-history-en.png)
