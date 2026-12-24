@@ -303,9 +303,13 @@
      </div>
     {:else if applicationIdentity}
      <p class="secondary">{$t(accountAuthorized?'此连接使用个人账号授权。请新增企业自建应用连接。':'使用企业自建应用身份读取资料，无需个人账号授权。请开通应用身份的只读权限，并将应用加入目标知识库或授予云盘文件夹阅读权限。')}</p>
-     <Button.Root class="outline" disabled={!canBrowse} onclick={()=>browse([])}>{$t('测试连接')}</Button.Root>
     {/if}
     {#if (draft.connection.drive&&(!desktopAccount||accountAuthorized))||platform==='rss'}<label>{$t(draft.connection.drive?'云盘文件夹链接或标识':'订阅地址')}<input bind:value={draft.connection.address} oninput={()=>resetConnection(!desktopAccount)} onkeydown={platform==='rss'?rssAddressKeydown:undefined} placeholder={platform==='rss'?rssExample:'https://…/drive/folder/…'} autocomplete="off" /></label>{/if}
+    {#if applicationIdentity&&!accountAuthorized&&!draft.connection.drive}
+     <label>{$t('知识库子目录链接或标识（选填）')}<input bind:value={draft.connection.address} oninput={()=>resetConnection(true)} placeholder="https://…/wiki/…" autocomplete="off" /></label>
+     <p class="secondary">{$t('只授权了部分目录时，填写已授权目录的链接；导入范围从该目录开始。')}</p>
+    {/if}
+    {#if applicationIdentity}<Button.Root class="outline" disabled={!canBrowse} onclick={()=>browse([])}>{$t('测试连接')}</Button.Root>{/if}
     {#if platform!=='feishu'&&platform!=='lark'}
     <p class="secondary">{$t(help[platform].text)} {#if help[platform].url}<Button.Root class="text-button" onclick={()=>{void api('open_external_link',{url:help[platform].url}).catch(e=>error=String(e));}}>{$t('打开平台设置')}</Button.Root>{/if}</p>
     <Button.Root class="outline" disabled={!canBrowse} onclick={()=>browse([])}>{$t(repository?'浏览分支':'测试连接')}</Button.Root>

@@ -228,7 +228,7 @@ fn normal_connection(mut connection: Connection) -> Result<Connection> {
         ),
         _ => {}
     }
-    if matches!(connection.platform, Platform::Feishu | Platform::Lark) && connection.drive {
+    if matches!(connection.platform, Platform::Feishu | Platform::Lark) && !connection.address.is_empty() {
         if let Ok(url) = reqwest::Url::parse(&connection.address) {
             let host = url.host_str().unwrap_or_default();
             let suffix = if connection.platform == Platform::Feishu {
@@ -239,7 +239,7 @@ fn normal_connection(mut connection: Connection) -> Result<Connection> {
             ensure!(
                 url.scheme() == "https"
                     && (host == suffix || host.ends_with(&format!(".{suffix}"))),
-                "请选择对应平台的云盘链接"
+                "请选择对应平台的 HTTPS 链接"
             );
             let segments = url
                 .path_segments()
@@ -247,8 +247,8 @@ fn normal_connection(mut connection: Connection) -> Result<Connection> {
                 .collect::<Vec<_>>();
             let token = segments
                 .windows(2)
-                .find(|parts| parts[0] == "folder")
-                .context("请输入云盘文件夹链接或标识")?[1];
+                .find(|parts| parts[0] == if connection.drive { "folder" } else { "wiki" })
+                .context(if connection.drive { "请输入云盘文件夹链接或标识" } else { "请输入知识库子目录链接或标识" })?[1];
             connection.address = token.into();
         }
     }

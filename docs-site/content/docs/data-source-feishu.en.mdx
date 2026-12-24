@@ -12,10 +12,12 @@ For an existing connection, remove the previously granted document-export scope 
 **Web / Docker: custom application identity**
 
 1. Create a custom app in the platform developer console and import the JSON below under **Application scopes**, then publish the app and complete the required approval. Do not enable document-export permissions. User scopes and OAuth redirect URLs are not needed for this mode.
-2. Enable the app bot and have the knowledge-base administrator grant it access to the target knowledge base. For Drive, grant the application read access to the target folder and its documents. A user's own access does not grant access to the application.
+2. Enable the app bot and have the knowledge-base administrator grant it access to the target knowledge base or specific directories. For Drive, grant the application read access to the target folder and its documents. A user's own access does not grant access to the application.
 3. In the SAG web app, open **Settings → Data sources → Feishu**. Enter the App ID and App Secret. For Drive, also enter the folder link or token.
 4. Select **Test connection**, choose the knowledge bases/pages or folders to import, then select **Save and import**. Set a sync schedule as needed. An empty list usually means the application has not been granted access to the source.
 5. Reopening a saved connection leaves App Secret blank. Leave it blank to keep the saved secret; changing App ID requires entering the corresponding secret again. Existing personal-account connections cannot be edited into application connections: add a new connection instead.
+
+If only a subtree is authorized, keep **Knowledge base** as the import type and enter its `https://…/wiki/…` link in **Knowledge-base directory link or token (optional)** before testing. SAG resolves that node directly without enumerating knowledge bases. Select the returned directory to import it and its readable descendants. Whole-space membership is not required for this path; inaccessible descendants remain unavailable. Use separate connections for separate authorized roots.
 
 ```json
 {

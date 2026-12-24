@@ -67,3 +67,24 @@ it('reopens a saved application without exposing its secret',async()=>{
  expect(input('App Secret').placeholder).toBe('留空保留已有凭据');
  expect(button('测试连接').disabled).toBe(false);
 });
+
+it('selects an authorized wiki directory by link without requiring a space listing',async()=>{
+ api.mockImplementation(async(_command,{action})=>{
+  if(action.action==='list')return {sources:[],documents:'/Documents'};
+  if(action.action==='browse')return {items:[{id:'wiki:space:allowed',title:'Authorized directory',expandable:true}],cursor:null};
+  if(action.action==='save')return {...action.source,id:'saved'};
+ });
+ mounted=mount(OnlineImport,{target:document.body,props:{platform:'feishu',onClose:vi.fn(),onImported:vi.fn(),onNotionZip:vi.fn()}});
+ await vi.waitFor(()=>expect(input('App ID')).toBeDefined());
+ await fill('App ID','application-id');await fill('App Secret','fixture-secret');
+ const link='https://team.feishu.cn/wiki/allowed';
+ await fill('知识库子目录链接或标识（选填）',link);
+ button('测试连接').click();
+ await vi.waitFor(()=>expect(input('Authorized directory')).toBeDefined());
+ expect(api).toHaveBeenCalledWith('online_import',{action:expect.objectContaining({action:'browse',connection:expect.objectContaining({address:link})})});
+ input('Authorized directory').click();await tick();
+ expect(button('保存并导入').disabled).toBe(false);
+ await fill('知识库子目录链接或标识（选填）','https://team.feishu.cn/wiki/other');
+ expect(input('Authorized directory')).toBeUndefined();
+ expect(button('保存并导入').disabled).toBe(true);
+});

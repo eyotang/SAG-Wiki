@@ -2607,5 +2607,7 @@
   "图片不可用": "Imagen no disponible",
   "使用企业自建应用身份读取资料，无需个人账号授权。请开通应用身份的只读权限，并将应用加入目标知识库或授予云盘文件夹阅读权限。": "Lee documentos con la identidad de una aplicación personalizada, sin autorización de una cuenta personal. Activa los permisos de solo lectura de la aplicación y concédele acceso a la base de conocimiento o carpeta de Drive.",
   "此连接使用个人账号授权。请新增企业自建应用连接。": "Esta conexión utiliza la autorización de una cuenta personal. Añade una nueva conexión de aplicación personalizada.",
-  "请填写有效的 App ID": "Introduce un App ID válido."
+  "请填写有效的 App ID": "Introduce un App ID válido.",
+  "知识库子目录链接或标识（选填）": "Enlace o token del directorio de la base de conocimientos (opcional)",
+  "只授权了部分目录时，填写已授权目录的链接；导入范围从该目录开始。": "Si solo hay directorios específicos autorizados, introduce el enlace de uno de ellos. La importación comienza desde ese directorio."
 }

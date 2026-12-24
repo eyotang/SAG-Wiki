@@ -2607,5 +2607,7 @@
 "图片不可用": "Image unavailable",
   "使用企业自建应用身份读取资料，无需个人账号授权。请开通应用身份的只读权限，并将应用加入目标知识库或授予云盘文件夹阅读权限。": "Read documents with a custom application identity. No personal-account authorization is needed. Enable read-only application scopes and grant the app access to the target knowledge base or Drive folder.",
   "此连接使用个人账号授权。请新增企业自建应用连接。": "This connection uses personal-account authorization. Add a new custom application connection.",
-  "请填写有效的 App ID": "Enter a valid App ID."
+  "请填写有效的 App ID": "Enter a valid App ID.",
+  "知识库子目录链接或标识（选填）": "Knowledge-base directory link or token (optional)",
+  "只授权了部分目录时，填写已授权目录的链接；导入范围从该目录开始。": "If only specific directories are authorized, enter an authorized directory link. Import starts from that directory."
 }

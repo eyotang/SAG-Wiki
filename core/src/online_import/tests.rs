@@ -317,3 +317,18 @@ async fn scheduler_handles_an_overdue_source_once_and_records_recovery() {
     scheduler.await.unwrap();
     service.finish().await.unwrap();
 }
+
+#[test]
+fn wiki_subtree_address_accepts_only_the_matching_platform_wiki_link() {
+    for (platform, host) in [(Platform::Feishu, "team.feishu.cn"), (Platform::Lark, "team.larksuite.com")] {
+        let connection = Connection { platform, drive:false, user_access:false,
+            app_id:"application".into(), address:format!("https://{host}/wiki/allowed?from=share") };
+        assert_eq!(normal_connection(connection.clone()).unwrap().address, "allowed");
+        for address in ["https://evil.example/wiki/allowed", "http://team.feishu.cn/wiki/allowed", "https://team.feishu.cn/docx/allowed"] {
+            let mut invalid = connection.clone(); invalid.address = address.into();
+            assert!(normal_connection(invalid).is_err());
+        }
+        let mut token = connection; token.address = "allowed".into();
+        assert_eq!(normal_connection(token).unwrap().address, "allowed");
+    }
+}

@@ -776,6 +776,19 @@ impl Remote {
                 }
                 next
             }
+            _ if parent.is_none() && !self.connection.address.is_empty() => {
+                let token = id_part(&self.connection.address)?;
+                let result = self.get("/open-apis/wiki/v2/spaces/get_node", &[("token", token)]).await?;
+                let node = &result["data"]["node"];
+                let space = id_part(value(node, "space_id")?)?;
+                let token = id_part(value(node, "node_token")?)?;
+                items.push(Resource {
+                    id: format!("wiki:{space}:{token}"),
+                    title: value(node, "title")?.into(),
+                    expandable: node["has_child"] == true,
+                });
+                None
+            }
             _ if parent.is_none() => {
                 let (rows, next) = self
                     .feishu_page(
@@ -1875,7 +1888,7 @@ mod tests {
                 drive,
                 user_access: false,
                 app_id: String::new(),
-                address: "folder".into(),
+                address: if drive { "folder".into() } else { String::new() },
             },
             token: "fixture-secret".into(),
             account_limits: Arc::default(),
@@ -2137,6 +2150,34 @@ mod tests {
             assert_eq!(children.items[0].id, "drive:nested");
             let nested = remote.browse(Some(&children.items[0].id), None).await.unwrap();
             assert!(nested.items.is_empty());
+            handler.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn application_browses_only_the_authorized_wiki_subtree() {
+        for platform in [Platform::Feishu, Platform::Lark] {
+            let node = json!({"space_id":"space","node_token":"allowed","obj_token":"doc",
+                "obj_type":"docx","title":"Authorized directory","has_child":true});
+            let child = json!({"node_token":"child","obj_token":"childdoc",
+                "obj_type":"docx","title":"Child","has_child":false});
+            let (mut remote, handler) = fixture(platform, false, vec![
+                ("GET /open-apis/wiki/v2/spaces/get_node?token=allowed", json!({"code":0,"data":{"node":node}})),
+                ("GET /open-apis/wiki/v2/spaces/space/nodes?page_size=50&parent_node_token=allowed", json!({"code":0,"data":{"items":[child]}})),
+                ("GET /open-apis/wiki/v2/spaces/get_node?token=allowed", json!({"code":0,"data":{"node":node}})),
+                ("GET /open-apis/wiki/v2/spaces/space/nodes?page_size=50&parent_node_token=allowed", json!({"code":0,"data":{"items":[child]}})),
+            ]).await;
+            remote.connection.address = "allowed".into();
+            let root = remote.browse(None, None).await.unwrap();
+            assert_eq!(root.items.len(), 1);
+            assert_eq!(root.items[0].id, "wiki:space:allowed");
+            assert_eq!(root.items[0].title, "Authorized directory");
+            assert!(root.items[0].expandable);
+            assert!(root.cursor.is_none());
+            let children = remote.browse(Some(&root.items[0].id), None).await.unwrap();
+            assert_eq!(children.items[0].id, "wiki:space:child");
+            let items = remote.items(&root.items[0].id).await.unwrap();
+            assert_eq!(items.len(), 2);
             handler.await.unwrap();
         }
     }
