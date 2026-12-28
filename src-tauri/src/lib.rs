@@ -1,10 +1,14 @@
+mod channel;
 mod cli_commands;
 mod data_directory;
+mod document_themes;
 mod share;
 mod note_import;
+mod media_preview;
 mod folder_picker;
 mod updates;
 mod web_clipper;
+mod link_import;
 mod quick_search;
 #[cfg(windows)]
 mod windows_icon;
@@ -75,6 +79,7 @@ fn output_value(output: Output) -> CommandResult<serde_json::Value> {
         IndexHistoryLog(value) => serde_json::to_value(value).map_err(error)?,
         FolderIndexOptions(value) => serde_json::to_value(value).map_err(error)?,
         McpTools(value) => serde_json::to_value(value).map_err(error)?,
+        ConversationPage(value) => serde_json::to_value(value).map_err(error)?,
         Conversations(value) => serde_json::to_value(value).map_err(error)?,
         Conversation(value) => serde_json::to_value(value).map_err(error)?,
         Query(value) => serde_json::to_value(value).map_err(error)?,
@@ -105,7 +110,7 @@ async fn rpc<R: tauri::Runtime>(state: &AppState<R>, operation: Operation) -> Co
                 .await
                 .map_err(error)?;
             client
-                .call(Operation::Snapshot, Duration::from_secs(30))
+                .call(Operation::Info, Duration::from_secs(30))
                 .await
                 .map_err(error)?;
             *state.client.lock().unwrap() = client.clone();
@@ -265,10 +270,10 @@ fn forward_events<R: tauri::Runtime>(state: Arc<AppState<R>>) -> tauri::async_ru
                 }
             }
             let mut events = client.subscribe();
-            let language = match client.call(Operation::Snapshot, Duration::from_secs(30)).await {
-                Ok(Output::Snapshot(snapshot)) => snapshot.settings.language,
+            let language = match client.call(Operation::GetSettings, Duration::from_secs(30)).await {
+                Ok(Output::Settings(settings)) => settings.language,
                 Ok(_) => {
-                    emit(&state.app, "app-error", "无法恢复 SAG 状态：快照响应无效");
+                    emit(&state.app, "app-error", "无法恢复 SAG 状态：设置响应无效");
                     continue;
                 }
                 Err(error) => {
@@ -306,6 +311,9 @@ fn forward_events<R: tauri::Runtime>(state: Arc<AppState<R>>) -> tauri::async_ru
                         }
                         ServiceEvent::DocumentFoldProgress(value) => {
                             emit(&state.app, "document-fold-progress", value)
+                        }
+                        ServiceEvent::TaskPreviewDelta { id, text } => {
+                            emit(&state.app, "task-preview-delta", serde_json::json!({ "id": id, "text": text }))
                         }
                         ServiceEvent::ToolApproval(value) => {
                             emit(&state.app, "tool-approval", value)
@@ -405,11 +413,13 @@ async fn stop_background<R: tauri::Runtime>(state: &AppState<R>) -> CommandResul
 }
 
 remote!(list_roots() => ListRoots);
-remote!(list_entries(path:String) => ListEntries);
+remote!(list_entries(path:String,folder_times:Option<bool>,include_removed:Option<bool>) => ListEntries);
 remote!(search_quick(id:String,query:String,scope:Vec<String>,page:usize) => SearchQuick);
 remote!(search_entries(id:String,query:String,scope:Vec<String>,page:usize) => SearchEntries);
 remote!(list_files() => ListFiles);
 remote!(read_document(path:String) => ReadDocument);
+remote!(preview_pdf_page(path:String,index:usize) => PreviewPdfPage);
+remote!(preview_document(path:String) => PreviewDocument);
 remote!(read_help_document(path:String) => ReadHelpDocument);
 remote!(explore_overview(scope:String,query:String,visible:Vec<i64>) => ExploreOverview);
 remote!(explore_graph(scope:String,request_id:String) => ExploreGraph);
@@ -419,10 +429,19 @@ remote!(add_root(path:String) => AddRoot);
 remote!(add_root_with_options(path:String,options:sag_protocol::types::FolderIndexOptions) => AddRootWithOptions);
 remote!(get_folder_index_options(path:String) => GetFolderIndexOptions);
 remote!(save_folder_index_options(path:String,options:sag_protocol::types::FolderIndexOptions,rebuild:bool) => SaveFolderIndexOptions);
+remote!(rename_file(path:String,name:String) => RenameFile);
+remote!(rename_folder(path:String,name:String) => RenameFolder);
 remote!(remove_root(path:String) => RemoveRoot);
+remote!(trash_folder(path:String) => TrashFolder);
+remote!(trash_file(path:String) => TrashFile);
+remote!(clear_folder(path:String) => ClearFolder);
 remote!(list_removed_directories() => RemovedDirectories);
 remote!(refresh_root(path:String) => RefreshRoot);
 remote!(reindex_all() => ReindexAll);
+remote!(reindex_file(path:String) => ReindexFile);
+remote!(move_entries(folder:String,paths:Vec<String>) => MoveEntries);
+remote!(copy_entries(root:String,paths:Vec<String>) => CopyEntries);
+remote!(import_files(root:String,paths:Vec<String>) => ImportFiles);
 remote!(retry_failed_indexes() => RetryFailedIndexes);
 remote!(get_index_status() => GetIndexStatus);
 remote!(get_index_history() => GetIndexHistory);
@@ -434,6 +453,26 @@ remote!(remove_all_roots() => RemoveAllRoots);
 remote!(save_document(path:String,body:String,expected_hash:Option<String>) => SaveDocument);
 remote!(get_chat_import_folder() => GetChatImportFolder);
 remote!(online_import(action:sag_protocol::online_import::Action) => OnlineImport);
+#[tauri::command]
+async fn export_task_result(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> CommandResult<()> {
+    use base64::Engine;
+    use tauri_plugin_dialog::DialogExt;
+    let raw = request.headers().get("x-sag-name").ok_or("缺少文件名")?;
+    let name = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(raw.as_bytes()).map_err(error)?).map_err(error)?;
+    let ext = if name.ends_with(".zip") { "zip" } else { "md" };
+    if name.contains(['/', '\\', ':']) || !name.ends_with(&format!(".{ext}")) { return Err("文件名无效".into()); }
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else { return Err("文件内容无效".into()) };
+    let bytes=bytes.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(path) = app.dialog().file().set_file_name(name).add_filter(ext,&[ext]).blocking_save_file() {
+            let path = path.into_path().map_err(error)?;
+            if path.extension().and_then(|value| value.to_str()) != Some(ext) { return Err("文件扩展名无效".into()); }
+            std::fs::write(path, bytes).map_err(error)?;
+        }
+        Ok(())
+    }).await.map_err(error)?
+}
+remote!(scheduled_tasks(action:sag_protocol::scheduled::Action) => ScheduledTasks);
 remote!(agent_artifacts(action:sag_protocol::agent_artifacts::Action) => AgentArtifacts);
 #[tauri::command]
 async fn choose_artifact_directory(app: tauri::AppHandle, title: String) -> CommandResult<Option<String>> {
@@ -465,8 +504,9 @@ async fn choose_chat_import_folder(state: State<'_, Arc<AppState>>) -> CommandRe
 }
 remote!(list_chat_sessions(source:sag_protocol::ChatSource,source_root:Option<String>,query:sag_protocol::ChatListQuery) => ListChatSessions);
 remote!(preview_chat_import(source:sag_protocol::ChatSource,source_root:String,paths:Vec<String>,include_tools:bool) => PreviewChatImport);
-remote!(import_chat_sessions(source:sag_protocol::ChatSource,source_root:String,sessions:Vec<sag_protocol::ChatSession>,include_tools:bool) => ImportChatSessions);
+remote!(import_chat_sessions(source:sag_protocol::ChatSource,source_root:String,sessions:Vec<sag_protocol::ChatSession>,include_tools:bool,destination:Option<String>) => ImportChatSessions);
 remote!(save_note(conversation_id:String,message_index:usize,target:Option<String>,file_name:Option<String>,expected_hash:Option<String>,remember:bool) => SaveNote);
+remote!(excerpt_target(path:String,create:bool) => ExcerptTarget);
 remote!(list_notes(scope:Option<String>) => ListNotes);
 remote!(get_note(path:String) => GetNote);
 remote!(verify_notes(paths:Vec<String>) => VerifyNotes);
@@ -490,12 +530,16 @@ remote!(test_model(kind:String,config:ModelConfig,key:String,model_proxy:Option<
 remote!(test_proxy_connection(proxy:ModelProxy) => TestProxyConnection);
 remote!(list_answer_models(config:ModelConfig,key:String,model_proxy:Option<ModelProxy>) => ListAnswerModels);
 remote!(test_mcp(server:McpServer,credentials:Option<McpCredentials>) => TestMcp);
+remote!(always_allow_tool(id:String) => AlwaysAllowTool);
 remote!(resolve_tool_approval(id:String,allow:bool) => ResolveToolApproval);
-remote!(list_conversations() => ListConversations);
+remote!(list_conversations(help:bool,offset:usize,limit:Option<usize>,query:Option<String>) => ConversationPage);
+remote!(get_conversation(id:String) => GetConversation);
+remote!(set_conversations_deleted(ids:Vec<String>,deleted:bool) => SetConversationsDeleted);
 remote!(clear_conversations() => ClearConversations);
 remote!(clear_all_data() => ClearAllData);
 remote!(edit_conversation(id:String,title:Option<String>,deleted:Option<bool>) => EditConversation);
 remote!(replace_messages(id:String,messages:Vec<Message>) => ReplaceMessages);
+remote!(steer_query(id:String,instruction:String) => SteerQuery);
 remote!(cancel_query(id:String) => CancelQuery);
 remote!(run_query(query:Query) => RunQuery);
 remote!(fold_document(id:String,document:sag_protocol::FoldDocument) => FoldDocument);
@@ -684,13 +728,13 @@ async fn save_settings(
 }
 #[tauri::command]
 async fn reveal_path(path: String, state: State<'_, Arc<AppState>>) -> CommandResult<()> {
-    let value = rpc(&state, Operation::AuthorizePath { path }).await?;
-    reveal(Path::new(value.as_str().unwrap())).map_err(error)
+    let value = rpc(&state, Operation::AuthorizePath { path, reveal: true }).await?;
+    show_in_file_manager(Path::new(value.as_str().unwrap()), true).map_err(error)
 }
 
 #[tauri::command]
 async fn open_source_file(path: String, state: State<'_, Arc<AppState>>) -> CommandResult<()> {
-    let value = rpc(&state, Operation::AuthorizePath { path }).await?;
+    let value = rpc(&state, Operation::AuthorizePath { path, reveal: false }).await?;
     let path = Path::new(value.as_str().unwrap());
     if !path.is_file() { return Err("原文件不可用".into()); }
     tauri::async_runtime::spawn_blocking(move || open_local_file(Path::new(value.as_str().unwrap())))
@@ -702,7 +746,7 @@ async fn reveal_docling_log(state: State<'_, Arc<AppState>>) -> CommandResult<()
     if !log.is_file() {
         return Err("尚未生成安装日志".into());
     }
-    reveal(&log).map_err(error)
+    show_in_file_manager(&log, true).map_err(error)
 }
 #[tauri::command]
 async fn open_index_history_file(id: i64, path: String, state: State<'_, Arc<AppState>>) -> CommandResult<()> {
@@ -727,7 +771,7 @@ fn open_local_file(path: &Path) -> CommandResult<()> {
 }
 #[tauri::command]
 fn open_data_directory(state: State<Arc<AppState>>) -> CommandResult<()> {
-    reveal(&state.data_dir).map_err(error)
+    show_in_file_manager(&state.data_dir, false).map_err(error)
 }
 #[tauri::command]
 fn open_about_link(target: &str) -> CommandResult<()> {
@@ -758,11 +802,19 @@ fn open_browser_url(url: &str) -> CommandResult<()> {
     }
     Ok(())
 }
-fn internal_navigation(url: &tauri::Url, dev_url: Option<&tauri::Url>) -> bool {
+fn internal_navigation(url: &tauri::Url, dev_url: Option<&tauri::Url>, discover_preview: bool) -> bool {
     (url.scheme() == "tauri" && url.host_str() == Some("localhost"))
         || (matches!(url.scheme(), "http" | "https") && url.host_str() == Some("tauri.localhost"))
         || (url.scheme() == "about" && matches!(url.path(), "blank" | "srcdoc"))
         || dev_url.is_some_and(|dev| url.origin() == dev.origin())
+        || (url.scheme() == "https"
+            && url.host_str() == Some("sag.wiki")
+            && url.port().is_none()
+            && url.path() == "/")
+        || (discover_preview
+            && url.scheme() == "http"
+            && url.host_str() == Some("127.0.0.1")
+            && matches!(url.port(), Some(4175 | 4184)))
 }
 #[cfg(test)]
 mod navigation_tests {
@@ -771,22 +823,39 @@ mod navigation_tests {
     #[test]
     fn external_pages_cannot_replace_the_app_or_document() {
         for address in ["https://psycnet.apa.org/record/2010-07936-005", "https://example.org", "file:///tmp/index.html", "javascript:alert(1)"] {
-            assert!(!internal_navigation(&tauri::Url::parse(address).unwrap(), None));
+            assert!(!internal_navigation(&tauri::Url::parse(address).unwrap(), None, false));
         }
         for address in ["tauri://localhost/", "http://tauri.localhost/index.html", "about:srcdoc#chapter", "about:blank"] {
-            assert!(internal_navigation(&tauri::Url::parse(address).unwrap(), None));
+            assert!(internal_navigation(&tauri::Url::parse(address).unwrap(), None, false));
         }
         let dev = tauri::Url::parse("http://127.0.0.1:1420").unwrap();
-        assert!(internal_navigation(&dev, Some(&dev)));
-        assert!(!internal_navigation(&tauri::Url::parse("http://127.0.0.1:1433").unwrap(), Some(&dev)));
+        assert!(internal_navigation(&dev, Some(&dev), false));
+        assert!(!internal_navigation(&tauri::Url::parse("http://127.0.0.1:1433").unwrap(), Some(&dev), false));
         assert!(open_external_link("file:///tmp/index.html").is_err());
     }
+
+    #[test]
+    fn discover_allows_production_and_opt_in_local_preview() {
+        let preview = tauri::Url::parse("http://127.0.0.1:4175/").unwrap();
+        assert!(!internal_navigation(&preview, None, false));
+        assert!(internal_navigation(&preview, None, true));
+        let rss = tauri::Url::parse("http://127.0.0.1:4184/").unwrap();
+        assert!(internal_navigation(&rss, None, true));
+        assert!(!internal_navigation(&rss, None, false));
+        let online = tauri::Url::parse("https://sag.wiki/?v=1#shared").unwrap();
+        assert!(internal_navigation(&online, None, true));
+        assert!(internal_navigation(&online, None, false));
+        for address in ["https://sag.wiki.evil.example/", "https://sag.wiki:444/", "http://sag.wiki/", "https://sag.wiki/article", "https://127.0.0.1:4175/", "http://localhost:4175/", "http://127.0.0.1:4176/"] {
+            assert!(!internal_navigation(&tauri::Url::parse(address).unwrap(), None, true));
+        }
+    }
 }
-fn reveal(path: &Path) -> anyhow::Result<()> {
+fn show_in_file_manager(path: &Path, select: bool) -> anyhow::Result<()> {
+    let select = select && path.parent().is_some();
     #[cfg(target_os = "macos")]
     {
         let mut c = std::process::Command::new("open");
-        if path.is_file() {
+        if select {
             c.arg("-R");
         }
         if !c.arg(path).status()?.success() {
@@ -796,7 +865,7 @@ fn reveal(path: &Path) -> anyhow::Result<()> {
     #[cfg(target_os = "windows")]
     {
         let mut c = std::process::Command::new("explorer.exe");
-        if path.is_file() {
+        if select {
             c.arg(format!("/select,{}", path.display()));
         } else {
             c.arg(path);
@@ -807,6 +876,8 @@ fn reveal(path: &Path) -> anyhow::Result<()> {
 }
 
 pub fn run() {
+    let discover_preview = cfg!(debug_assertions)
+        && std::env::var("VITE_SAG_DISCOVER_PREVIEW").as_deref() == Ok("1");
     let builder = tauri::Builder::default();
     // Detect a second Windows launch before initializing shortcuts, the tray or service.
     #[cfg(windows)]
@@ -817,9 +888,13 @@ pub fn run() {
     }));
     let app = builder
         .plugin(tauri::plugin::Builder::<tauri::Wry>::new("external-links")
-            .on_navigation(|webview, url| {
+            .on_navigation(move |webview, url| {
                 let app = webview.app_handle();
-                if internal_navigation(url, if cfg!(debug_assertions) { app.config().build.dev_url.as_ref() } else { None }) {
+                if internal_navigation(
+                    url,
+                    if cfg!(debug_assertions) { app.config().build.dev_url.as_ref() } else { None },
+                    discover_preview,
+                ) {
                     return true;
                 }
                 if let Err(error) = open_external_link(url.as_str()) {
@@ -831,6 +906,13 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().with_handler(quick_search::handle).build())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(updates::UpdateSession::default())
+        .manage(media_preview::Previews::default())
+        .register_asynchronous_uri_scheme_protocol("sag-media", |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(media_preview::serve(&app.state::<media_preview::Previews>(), request));
+            });
+        })
         .manage(note_import::Imports::default())
         .manage(share::Shares::default())
         .setup(|app| {
@@ -951,6 +1033,15 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            channel::config::export_config,
+            channel::config::import_config,
+            channel::list_sites,
+            channel::save_site,
+            channel::delete_site,
+            channel::channel_folder,
+            channel::save_channel_document,
+            channel::save_discover_article,
+            channel::prepare_publish_images,
             share::prepare_share, share::upload_share, share::close_share, share::receive_share,
             share::get_share_settings, share::save_share_settings, share::share_clipboard,
             share::get_share_history, share::cancel_share,
@@ -971,6 +1062,8 @@ pub fn run() {
             quick_search::take_quick_search_request,
             quick_search::quick_search_main_ready,
             web_clipper::get_web_clipper,
+            link_import::fetch_link_page,
+            link_import::localize_link_images,
             web_clipper::add_web_clipper_folder,
             web_clipper::export_web_clipper,
             cli_commands::get_cli_settings,
@@ -988,6 +1081,10 @@ pub fn run() {
             folder_picker::folder_locations,
             list_files,
             read_document,
+            preview_pdf_page,
+            preview_document,
+            media_preview::open_media_preview,
+            media_preview::close_media_preview,
             read_help_document,
             save_chat_image,
             save_chat_image_data,
@@ -999,10 +1096,19 @@ pub fn run() {
             add_root_with_options,
             get_folder_index_options,
             save_folder_index_options,
+            rename_folder,
+            rename_file,
             remove_root,
+            trash_folder,
+            trash_file,
+            clear_folder,
             list_removed_directories,
             refresh_root,
             reindex_all,
+            reindex_file,
+            move_entries,
+            import_files,
+            copy_entries,
             retry_failed_indexes,
             get_index_status,
             get_index_history,
@@ -1014,6 +1120,8 @@ pub fn run() {
             remove_all_roots,
             save_document,
             get_chat_import_folder,
+            scheduled_tasks,
+            export_task_result,
             agent_artifacts,
             choose_artifact_directory,
             get_chat_import_schedule,
@@ -1024,6 +1132,7 @@ pub fn run() {
             import_chat_sessions,
             online_import,
             save_note,
+            excerpt_target,
             list_notes,
             get_note,
             verify_notes,
@@ -1046,13 +1155,17 @@ pub fn run() {
             test_mineru,
             clear_mineru_key,
             test_mcp,
+            always_allow_tool,
             resolve_tool_approval,
             clear_model_key,
             list_conversations,
+            get_conversation,
+            set_conversations_deleted,
             clear_conversations,
             clear_all_data,
             edit_conversation,
             replace_messages,
+            steer_query,
             cancel_query,
             run_query,
             summarize_search,
@@ -1061,8 +1174,13 @@ pub fn run() {
             open_source_file,
             reveal_docling_log,
             open_data_directory,
+            document_themes::list_document_themes,
+            document_themes::read_document_theme,
+            document_themes::import_document_theme,
+            document_themes::open_document_themes,
             data_directory::get_data_directory,
             data_directory::migrate_data_directory,
+            data_directory::library_backup,
             open_about_link,
             open_external_link,
             updates::check_app_update,

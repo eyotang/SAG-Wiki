@@ -1,0 +1,66 @@
+---
+title: "Discover"
+description: "Browse sites and recent stories, save individual articles or subscribe to updates."
+---
+
+## Browse and search
+
+Select the compass in the desktop app’s top bar to open **Discover**. Browse sites by category or open an article from **Latest stories**. Select a site and use the list on the left to switch articles.
+
+Categories follow the main language of each site. Latest stories follow the language of each article. Search covers all languages. Each site lists up to 100 recent articles. If you see only a summary, follow the original link to read the full article.
+
+Enter a site name or keywords from an article title, then select **Search** or press Enter. Typing alone does not start a search. You can search for Chinese site names using pinyin. For example, type `jike` or `ji ke` to find 极客公园.
+
+**Related articles** appear above matching sites, newest first. Select a category to narrow the results. Select **Load more** to see up to 12 more articles.
+
+Open a search result to keep the matching articles in the sidebar. Scroll to the bottom to load more. The site and subscription button at the top follow the selected article. Return to Discover to see your results again.
+
+**Related articles** and **Latest stories** group copies that link to the same article or have matching titles and text. Search favors the most complete version, then one with a cover image. **Latest stories** prioritizes recent illustrated articles and shows each title once per batch. Site directories and subscriptions stay unchanged.
+
+## Search news with MCP
+
+Open [Discover](https://sag.wiki/?lang=en) and select **Connect MCP** to copy the command for Codex or Claude Code, or the configuration for SAG Wiki.
+
+Use `search_news` to search public article titles. Results include a `cover` URL when a cached cover is available. Pass a result’s `id` to `read_news` to get the article text or excerpt. The `images` list includes only URLs for images cached by SAG Wiki, in article order. If none are cached, the list is empty.
+
+## AI summary
+
+When enabled, **AI summary** appears above the title of public articles with more than 800 non-whitespace characters. The first reader triggers a summary of up to 200 characters. Select the heading to collapse it.
+
+All readers share the summary until the text changes. Private articles are excluded. If an administrator removes the summary, the article stays available. Discover will not automatically summarize that version again.
+
+## Download a single article
+
+In the article preview, click **Download** next to **Subscribe**. Click **Downloaded** to open the containing folder in **Files**. The view scrolls to the article and selects it. Downloading one article leaves your subscriptions unchanged.
+
+![Download an article and its images from the preview](/images/product-discover-article-en.png)
+
+The article is saved as Markdown in `Documents/sag-wiki/clippings/`. HTTPS images go into the adjacent `assets/` folder. Images that fail to download keep their original links. Summary-only feeds save just the summary.
+
+## Subscribe to a site
+
+Select **Subscribe** on the Discover home page or in an article preview. If you have a site or RSS link, open **Subscribe to updates**, paste the link, select **View content** and check the site before subscribing.
+
+View sites under **My subscriptions**. To copy links or manage sites you publish, open [Discover settings](/en/docs/discover-settings).
+
+## Read offline and sync
+
+Expand **Subscriptions** in the sidebar and select a site to read offline. New subscriptions go into `Documents/sag-wiki/subscriptions/<site name>/`, with images in the site’s `assets/` folder.
+
+Images embedded in the RSS body appear between paragraphs in their original order. Attachments without a position appear at the top. Older articles regain their image order when the feed supplies the original content again and the app syncs it.
+
+The desktop app syncs hourly while running. After an interruption, select **Sync now** under **My subscriptions** to retry pending articles and images without changing the schedule.
+
+If you edited a local article, updates are saved as separate copies. Articles removed from the source or its recent list stay on your device.
+
+### When an external RSS feed stops responding
+
+If a direct request for a cached external feed fails, Discover can retry once through a proxy. Your published sites, private subscriptions, and local files never go through this proxy.
+
+After every 24 consecutive failed hourly checks, Discover looks for a new feed address on the original site. If article links and titles match the cached history, Discover switches to the new address automatically. You keep your subscription and can read cached articles during these checks.
+
+## Unsubscribe
+
+Under **Subscriptions**, right-click the site folder, choose **Unsubscribe** and confirm. Sync stops and your folder, articles and images stay on the device.
+
+See also [Publish a site](/en/docs/publish) and [RSS / Atom](/en/docs/data-source-rss).

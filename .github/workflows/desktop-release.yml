@@ -50,7 +50,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24.13.0'
       - name: Validate versions, commit and release tag
@@ -88,7 +88,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24.13.0'
           cache: npm
@@ -127,7 +127,7 @@ jobs:
         with:
           ref: ${{ needs.validate.outputs.commit }}
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24.13.0'
           cache: npm
@@ -188,7 +188,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24.13.0'
           cache: npm
@@ -411,7 +411,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24.13.0'
           cache: npm
@@ -498,20 +498,24 @@ jobs:
       - name: 'Run native Rust suite: core'
         env:
           CARGO_PROFILE_TEST_DEBUG: '1'
-          SAG_CORE_TEST_PROFILE: ${{ matrix.platform == 'macos-intel' && 'profile.test.package.sag-core.debug=0' || '' }}
-          SAG_CORE_TEST_CODEGEN: ${{ matrix.platform == 'macos-intel' && 'profile.test.package.sag-core.codegen-units=32' || '' }}
+          SAG_CORE_TEST_PROFILE: ${{ runner.os == 'macOS' && 'profile.test.package.sag-core.debug=0' || '' }}
+          SAG_CORE_TEST_CODEGEN: ${{ runner.os == 'macOS' && 'profile.test.package.sag-core.codegen-units=32' || '' }}
         if: steps.reuse.outputs.reuse != 'true' && matrix.kind == 'test' && needs.validate.outputs.native_tests != 'reuse' && needs.validate.outputs.test_core != 'false'
         run: |
           core_profile=()
           if [[ -n "$SAG_CORE_TEST_PROFILE" ]]; then
             core_profile=(--config "$SAG_CORE_TEST_PROFILE" --config "$SAG_CORE_TEST_CODEGEN")
           fi
+          # Keep the large arm64 test executable below the macOS 15 dyld shared region.
+          if [[ "$RELEASE_PLATFORM" == macos ]]; then
+            core_profile+=(--config profile.test.package.sag-core.strip=true)
+          fi
           cargo test "${core_profile[@]}" --locked --timings --manifest-path core/Cargo.toml --lib --tests
       - name: 'Run native Rust suite: cli'
         env:
           CARGO_PROFILE_TEST_DEBUG: '1'
-          SAG_CORE_TEST_PROFILE: ${{ matrix.platform == 'macos-intel' && 'profile.test.package.sag-core.debug=0' || '' }}
-          SAG_CORE_TEST_CODEGEN: ${{ matrix.platform == 'macos-intel' && 'profile.test.package.sag-core.codegen-units=32' || '' }}
+          SAG_CORE_TEST_PROFILE: ${{ runner.os == 'macOS' && 'profile.test.package.sag-core.debug=0' || '' }}
+          SAG_CORE_TEST_CODEGEN: ${{ runner.os == 'macOS' && 'profile.test.package.sag-core.codegen-units=32' || '' }}
         if: steps.reuse.outputs.reuse != 'true' && matrix.kind == 'test' && needs.validate.outputs.native_tests != 'reuse' && needs.validate.outputs.test_cli != 'false'
         run: |
           core_profile=()
@@ -847,7 +851,7 @@ jobs:
           ref: ${{ needs.validate.outputs.commit }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24.13.0'
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -949,7 +953,7 @@ jobs:
           ref: ${{ needs.validate.outputs.commit }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24.13.0'
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -1015,10 +1019,26 @@ jobs:
           ref: ${{ needs.validate.outputs.commit }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24.13.0'
       - name: Publish the checked draft without rolling back latest
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/automatic-release.mjs publish
+
+  dispatch-npm:
+    name: Start npm CLI release
+    needs: publish
+    if: github.repository == 'Zleap-AI/SAG-Wiki' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run npm-cli-release.yml --repo "$GITHUB_REPOSITORY" --ref main \
+            -f "tag=$GITHUB_REF_NAME" -f "commit=$GITHUB_SHA"

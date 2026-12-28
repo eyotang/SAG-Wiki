@@ -7,9 +7,17 @@ description: "Add a folder, search your files and ask your first question."
 
 Choose an installer on the [installation page](/en/docs/installation). For agent-only use, follow [Agent integration](/en/docs/agents); the desktop app is optional.
 
-The desktop app automatically shows the quick-start tutorial on first launch, without waiting for the library or other startup tasks to load. After you close or finish it, it stays hidden on later launches. Reopen it from **Settings → General → Quick start → View tutorial**.
+On first launch, the desktop tutorial shows how to add a folder, [import data](/en/docs/data-sources), [subscribe to feeds](/en/docs/data-source-rss) and [write Markdown notes](/en/docs/files). It also covers searching file contents and checking citations in answers. **Local text indexing and quick search work without a model.**
+
+![The first step of the quick-start tutorial shows how to add a local folder](/images/product-quick-start-en.png)
+
+If you haven't configured an answer model, select **Quick setup for the answer model** on the Q&A slide or click **Next** to see the [local knowledge management platform overview](/images/product-quick-start-summary-en.png). Click **Get started** to finish the tutorial.
+
+Once you close or finish the tutorial, it stays hidden on later launches. Reopen it from **Settings → General → Quick start → View tutorial**.
 
 On first initialization, the app creates `Documents/sag-wiki/clippings` and adds `Documents/sag-wiki` to folder management. Use it for notes and web clippings, or add other folders. Existing libraries are unchanged.
+
+The desktop navigation bar shows the name of the current page. Select the speech bubble for **Chat**, the magnifying glass for **Search**, or the folder for **Files**. Hover over any icon to see its name.
 
 When the desktop window is 680 pixels wide or less, the app switches to one column. Open the sidebar with the button in the upper left, or use the dropdown at the top of Settings to switch between all categories. Widen the window to restore the original layout.
 
@@ -35,6 +43,6 @@ How does this project handle login and permissions?
 
 ## 5. Ask a question
 
-Configure an answer model and open Q&A. Wait for retrieval and generation, then open a citation to check the original source. Type `@` to select a file.
+Configure an answer model and open **Chat**. Wait for retrieval and generation, then open a citation to check the original source. Type `@` to select a file.
 
 <Callout title="Check your setup">The folder is indexed, quick search finds source text, and deep search or Q&A returns relevant sources after model setup.</Callout>

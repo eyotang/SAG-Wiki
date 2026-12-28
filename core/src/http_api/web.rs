@@ -17,7 +17,7 @@ use subtle::ConstantTimeEq;
 use tokio_util::sync::CancellationToken;
 
 mod chat_image;
-mod library;
+pub(super) mod library;
 
 const ASSETS: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/web-assets.rs"));
 
@@ -154,7 +154,7 @@ async fn route(
             .header(header::CACHE_CONTROL, "no-cache")
             .header("x-content-type-options", "nosniff")
             .header("referrer-policy", "no-referrer")
-            .header("content-security-policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'")
+            .header("content-security-policy", "default-src 'self'; connect-src 'self' https://sag.wiki/model_prices_and_context_window.json; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'")
             .body(Full::new(bytes).boxed()).unwrap());
     }
     if !authorized || closed.is_cancelled() {
@@ -261,27 +261,8 @@ async fn route(
     .map_err(ApiError::bad)?
     .to_bytes();
     let input: WebOperation = serde_json::from_slice(&bytes).map_err(ApiError::bad)?;
-    if let WebOperation::Service(Op::Api { action:
-        action @ (ApiAction::WebCode | ApiAction::WebRotateCode | ApiAction::WebSetAccessCode { .. }),
-    }) = &input {
-        let _gate = tokio::select! {
-            _ = stop.cancelled() => return Err(ApiError::stopped()),
-            _ = disconnected.cancelled() => return Err(ApiError::stopped()),
-            _ = closed.cancelled() => return Err(ApiError::unauthorized()),
-            gate = api.gate.lock() => gate,
-        };
-        if closed.is_cancelled() {
-            return Err(ApiError::unauthorized());
-        }
-        // The request that changes the code must receive its result even when it invalidates
-        // the session that authorized it. Other requests still use the usual cancellation path.
-        let code = match action {
-            ApiAction::WebCode => api.web_code().map(Some),
-            ApiAction::WebRotateCode => api.update_web_code(true, true),
-            ApiAction::WebSetAccessCode { required } => api.update_web_code(*required, false),
-            _ => unreachable!(),
-        }.map_err(ApiError::bad)?;
-        return Ok(response(StatusCode::OK, json!({"code": code})));
+    if !access_code_required && !input.anonymous_allowed() {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "access_code_required", "请先在主机开启网页访问码并登录"));
     }
     let cancel = closed.child_token();
     let _guard = cancel.clone().drop_guard();
@@ -403,7 +384,9 @@ async fn route(
     };
     if let Output::Settings(mut settings) = result {
         settings.mcp_servers.clear();
+        settings.custom_skills.clear();
         for profile in settings.model_profiles.values_mut() {
+            profile.enabled_skills.clear();
             profile.mcp_servers.clear();
             profile.mcp_tools.retain(|id, _| id == crate::sag_mcp::ID);
         }
@@ -433,8 +416,42 @@ enum WebOperation {
     },
 }
 
+impl WebOperation {
+    // Anonymous sessions may use the workspace, but cannot administer the host.
+    fn anonymous_allowed(&self) -> bool {
+        matches!(self,
+            Self::Library(library::Operation::WebLibrary | library::Operation::CreateWebFolder { .. })
+            | Self::Service(Op::ListRoots | Op::ListEntries { .. } | Op::SearchEntries { .. }
+                | Op::SearchQuick { .. } | Op::ListFiles | Op::ReadDocument { .. }
+                | Op::ReadHelpDocument { .. } | Op::GetSettings | Op::Info | Op::RuntimeSchema
+                | Op::LoadImage { .. } | Op::ListConversations | Op::RunQuery { .. }
+                | Op::ConversationPage { .. } | Op::GetConversation { .. }
+                | Op::ResolveToolApproval { .. }
+                | Op::SummarizeSearch { .. } | Op::SteerQuery { .. } | Op::CancelQuery { .. } | Op::FoldDocument { .. }
+                | Op::ListDrafts | Op::ListNotes { .. } | Op::GetNote { .. } | Op::VerifyNotes { .. }
+                | Op::ExploreOverview { .. } | Op::ExploreGraph { .. } | Op::ExploreNeighbors { .. }
+                | Op::ExploreEvidence { .. } | Op::GetIndexStatus | Op::GetIndexHistory
+                | Op::GetIndexHistoryLog { .. } | Op::RemovedDirectories | Op::RemoveIndexedFile { .. }
+                | Op::RemovedFiles | Op::RestoreRemovedFile { .. } | Op::GetFolderIndexOptions { .. }
+                | Op::DoclingStatus)
+        )
+    }
+}
+
 fn allowed(op: &Op) -> bool {
+    if matches!(op, Op::ListEntries { include_removed: Some(true), .. }) {
+        return false;
+    }
     use sag_protocol::online_import::Action;
+    if let Op::ScheduledTasks { action } = op {
+        // Web clients create folders through the existing web library operation.
+        use sag_protocol::scheduled::Action as Scheduled;
+        return match action {
+            Scheduled::CreateFolder { .. } | Scheduled::ConfirmDraft { .. } | Scheduled::ReviseDraft { .. } => false,
+            Scheduled::Save { task } | Scheduled::Preview { task, .. } | Scheduled::Estimate { task } => task.tools.is_empty(),
+            _ => true,
+        };
+    }
     if let Op::OnlineImport { action } = op {
         return match action {
             Action::AccountLogin { .. } | Action::AccountLoginStatus { .. } | Action::CancelAccountLogin { .. } => false,
@@ -487,15 +504,20 @@ fn allowed(op: &Op) -> bool {
             | Op::ClearAllData
             | Op::LoadImage { .. }
             | Op::ListConversations
+            | Op::ConversationPage { .. }
+            | Op::GetConversation { .. }
+            | Op::SetConversationsDeleted { .. }
             | Op::EditConversation { .. }
             | Op::ReplaceMessages { .. }
             | Op::RunQuery { .. }
+            | Op::ResolveToolApproval { .. }
             | Op::SummarizeSearch { .. }
-            | Op::CancelQuery { .. }
+            | Op::SteerQuery { .. } | Op::CancelQuery { .. }
             | Op::FoldDocument { .. }
             | Op::PutDraft { .. }
             | Op::ListDrafts
             | Op::DeleteDraft { .. }
+            | Op::ExcerptTarget { .. }
             | Op::ListNotes { .. }
             | Op::GetNote { .. }
             | Op::VerifyNotes { .. }
@@ -514,6 +536,7 @@ fn allowed(op: &Op) -> bool {
             | Op::RetryFailedIndexes
             | Op::RefreshRoot { .. }
             | Op::ReindexAll
+            | Op::ReindexFile { .. }
             | Op::RemovedDirectories
             | Op::RemoveIndexedFile { .. }
             | Op::RemovedFiles

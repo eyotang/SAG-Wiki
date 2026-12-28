@@ -1,11 +1,207 @@
 # 更新日志 / Changelog
 
+## 1.2.0
+
+- **定时任务**支持结合本地资料、网页和 MCP 工具生成报告，可在对话中创建、编辑任务和查看进度。
+- **对话**支持使用技能、保存图文笔记和编辑文件。生成时可将新消息排队或用它引导当前任务，长对话支持自动和手动压缩。
+- **图片解析**支持单独使用 MinerU、Docling 或视觉模型，也可由 MinerU 或 Docling 先提取文字和表格，再由模型补充画面描述。
+- 桌面端新增**批量导入网页链接**。在文件夹中选择「新建文档 → 导入链接」，即可将多篇网页保存为 Markdown，并下载正文配图。
+- **问答会话**按时间分组，滚动时分批加载。支持搜索全部会话、批量删除和撤销删除，对话右上角新增「新会话」按钮。
+- 客户端、API 和 MCP 的**搜索结果**保持一致，重复搜索更快。
+- **本地决策树**在快速搜索中优化结果排序，在深入搜索中筛选相关片段。
+
+### English
+
+- **Scheduled tasks** can combine local files, web pages and MCP tools in one report. Create, edit and track tasks in desktop chat.
+- **Chat** now supports skills, saving illustrated notes, and editing files. Queue a new message or use it to steer the current task. Long chats can be compacted automatically or manually.
+- **Image parsing** can use MinerU, Docling, or a vision model on its own. In combined mode, MinerU or Docling extracts text and tables first, then the model adds missing visual details.
+- **Import multiple web pages** on desktop. Open a folder and choose **New document → Import links** to save each page as Markdown and download its images.
+- **Q&A conversations** are grouped by date and load in batches as you scroll. Search all conversations, delete several at once, or undo a deletion. Select **New chat** in the upper right to start a new conversation.
+- **Search** results are now consistent across the app, API, and MCP, and repeated searches are faster.
+- A **local decision tree** ranks quick search results and selects relevant passages for deep search.
+
+## 1.1.2
+
+- 桌面端调用 **MCP 工具**时可选择「始终允许」，今后该服务已启用的工具无需重复确认。
+- 侧栏的**索引状态条**精简为一行，点击可查看进度、失败原因并重试失败文件。
+- 侧栏底部新增**更新按钮**，点击即可下载新版并查看进度，校验通过后自动安装并重启。
+
+### English
+
+- Choose **Always allow** when approving an **MCP tool** on desktop to skip future prompts for all enabled tools on that server.
+- The sidebar now shows **indexing status** on one line. Click to view progress, check errors, and retry failed files.
+- Use the new **update button** at the bottom of the sidebar to download an update and track its progress. The app installs the verified update and restarts automatically.
+
+## 1.1.1
+
+- 新增 **20 款文档主题**，包括论文、公文和工作报告样式，支持导入 Typora 主题和自定义 CSS。
+- 在 **Markdown 预览**中点击 Aa 即可切换主题、字号和三档窗口宽度，与外观设置同步。
+- **MCP** 新增 `show-image`，可直接查看授权目录内的图片，包括 Markdown 引用的配图。
+- **CLI 和 MCP** 可通过 `sag find` 和 `find-files` 按名称或扩展名查找文件和文件夹，图片无需单独索引。
+- 更新**快速入门**，介绍数据导入、网站订阅、笔记、搜索和问答。
+- 修复 **MinerU** 转换稿中部分 HTML 表格显示异常的问题。
+- 修复切换明暗模式后订阅目录显示为空的问题，问答图片下方不再显示自动生成的哈希文件名。
+
+### English
+
+- Choose from **20 document themes**, including academic papers, official notices, and reports. Import Typora themes or customize the CSS.
+- Select Aa in a **Markdown preview** to change the theme, font size, or window width. The three width options and other preferences stay in sync with Appearance settings.
+- The new **MCP** tool `show-image` opens images in authorized folders, including images linked from Markdown.
+- Use `sag find` in the **CLI** or `find-files` in **MCP** to find files and folders by name or extension. Images need no separate index.
+- The updated **Quick Start** covers data imports, website subscriptions, notes, search, and Q&A.
+- Fixed incorrect rendering of some HTML tables in documents converted by **MinerU**.
+- Fixed subscription folders appearing empty after switching between light and dark modes. Q&A now hides auto-generated hash filenames below images.
+
+## 1.1.0
+
+- **文件管理**支持多选、拖放、复制、剪切、粘贴和目录内搜索。
+- 统一了文件和文件夹的**移除与删除**操作，移除后可右键重新添加到知识库。
+- 优化了**大目录加载**，复制和移动文件时可复用已有索引。
+- **文档预览**支持直接打开原文件，精简了阅读工具栏。
+- **图片查看器**支持左右拖动切图，优化了缩放和切换体验。
+- **首页标签栏**支持在设置中拖动排序。
+- **定时任务**支持定位结果文件和单独删除结果记录。
+- 可在**发现**中下载单篇文章，也可从文件夹直接管理已发布的网站。
+- 补充了 **Linux 和 NAS** 存储配置及知识库迁移指南。
+
+### English
+
+- **File management** now supports multi-select, drag and drop, copy, cut, paste, and in-folder search.
+- **Removal and deletion** work the same way for files and folders. Right-click a removed item to add it back to the library.
+- **Large folders** load more efficiently. SAG Wiki can reuse existing indexes when you copy or move files.
+- **Document previews** have a simpler reading toolbar and a shortcut to open the original file.
+- The **image viewer** supports swiping between images, with smoother zooming and transitions.
+- Drag **home tabs** in Settings to reorder them.
+- **Scheduled tasks** let you locate output files and remove individual result entries.
+- Download individual articles in **Discover** and manage published sites directly from their folders.
+- The **user guide** now covers Linux and NAS storage setup and library migration.
+
+## 1.0.5
+
+- 新增**划选摘录**。阅读时选中文字即可提问或保存摘录。同一份资料的摘录汇总到一个 Markdown 文件，可在原文高亮处补充想法，原文件保持不变。
+- 编辑 Markdown 时，输入 `@` 可搜索并引用文件或段落，也可以粘贴复制的引用。手动插入的引用按正文顺序自动编号。点击问答笔记中的引用编号可定位原文。
+- 新增**文档结构导图**，在本地按 Markdown 标题生成，无需调用模型。可在导图中增删标题、编辑正文，调整标题和正文的文字格式，保存后写回原文件。
+- 桌面端支持**知识库备份与恢复**，可迁移设置、索引、问答记录和定时任务，按需附带已索引的原文件、转换缓存和模型密钥。附带密钥时必须设置备份密码。
+- Markdown 支持**弹窗预览**。点击「编辑」可展开为完整编辑器，保存后回到预览。查看转换稿时，点击右上角的 ↗ 可打开原文件。
+- 文件页新增**网格视图**，可浏览图片缩略图。切换文件夹后沿用上次选择的列表或网格视图。
+- 网页问答可调用主机为当前模型启用的 **MCP 工具**。关闭访问码后，能访问网页的访客也可调用这些工具。
+- 自定义决策模型可勾选「直接使用填写的地址」，保留完整接口路径。默认仍会自动补全地址。
+
+### English
+
+- **Highlight and save excerpts** or ask a question about selected text as you read. Excerpts from the same source go into one Markdown file. Click a highlight to add a thought without changing the source file.
+- Type `@` in the Markdown editor to find and cite a file or passage, or paste a copied reference. Manual references are numbered in order of appearance. Click a citation in a Q&A note to jump to the source passage.
+- The new **document map** uses Markdown headings to build an outline locally without a model. Add or remove headings, edit section text, format headings and body text, and save changes to the original file.
+- **Back up and restore a knowledge base** on desktop, including settings, the index, conversations and scheduled tasks. You can include indexed source files, the conversion cache and model API keys. Including keys requires a backup password.
+- **Preview Markdown** in a dialog. Select **Edit** to expand the preview into the full editor and save to return to the preview. When viewing a converted document, click ↗ to open the original file.
+- **Grid view** shows image thumbnails in Files. SAG Wiki remembers your last choice of list or grid view across folders.
+- Web chat can use **MCP tools** enabled on the host for the selected model. When the access code is off, anyone who can reach the web app can use those tools.
+- Select **Use URL as entered** for a custom decision model to keep the full endpoint path. Automatic URL completion remains the default.
+
+## 1.0.4
+
+- 桌面端支持右键**重命名文件夹**。本地文件夹改名后，索引和定时任务中的路径会自动更新，无需重新添加文件夹。
+- 修复附图提问时，模型检索知识库可能导致回答中断的问题。
+- 修复 Windows 发布网站和 RSS 时，无法读取 Markdown 中用相对路径引用的本地图片的问题。
+
+### English
+
+- On desktop, right-click a local folder and choose **Rename**. SAG Wiki updates the index and scheduled task paths automatically, so you don't need to add the folder again.
+- Fixed an issue that could interrupt answers when the model searched the knowledge base with a photo attached to the question.
+- Fixed an issue on Windows that prevented websites and RSS feeds from including local images referenced by relative paths in Markdown.
+
+## 1.0.3
+
+- 新增**定时任务**，可定期汇总指定文件夹中的资料，生成带配图的 Markdown 报告。支持自定义模板和流式试写。
+- CLI 新增 `sag read` 命令，MCP 新增 `read` 工具。可根据搜索结果中的路径和行号分段读取已索引文档，按需继续读取下一页。
+- 在「设置 → 通用」中可勾选首页显示的标签，并从中选择启动页面。至少保留一个标签。隐藏「任务」或「发现」后，定时任务和订阅同步照常运行。
+- 桌面端进入文件夹后，可在「新建文档」旁或通过右键菜单新建子文件夹。设置任务的资料文件夹和保存位置时，也可直接在文件树中新建子文件夹。
+- 问答、搜索总结、任务试写和运行记录支持**费用预估**，可在「模型设置」中开启。
+
+### English
+
+- **Scheduled tasks** turn files from selected folders into illustrated Markdown reports on a schedule. You can save custom templates and preview drafts as they stream.
+- The new `sag read` CLI command and MCP `read` tool let you use paths and line numbers from search results to read indexed documents a page at a time.
+- In **Settings → General**, choose which tabs to show and which one opens at startup. At least one tab must remain visible. Scheduled tasks and subscription sync continue when you hide Tasks or Discover.
+- On desktop, open a folder and create a subfolder next to **New document** or from the context menu. You can also create subfolders in the folder tree when choosing task sources and destinations.
+- Enable **Cost estimates** in **Model settings** for answers, search summaries, trial drafts and task runs.
+
+## 1.0.2
+
+- 修复 CLI 同时添加父文件夹和子文件夹时，偶尔误报文件夹已移除的问题。
+- 桌面端可将单个文件移入回收站。使用访问码登录后，可在 Web 工作区删除文件、清空文件夹或删除整个文件夹。API 密钥需要单独授予删除权限。([#251](https://github.com/Zleap-AI/SAG-Wiki/issues/251))
+- 网页访问码仅可在主机上管理。匿名访客无法修改设置或管理 API 密钥。
+- 深入搜索时，主窗口分两行显示当前步骤和耗时，多轮检索或分批评分时还会显示轮次和批次进度。([#247](https://github.com/Zleap-AI/SAG-Wiki/issues/247))
+- 可从图片预览直接查看已索引的 Markdown 转换稿，修复 MinerU 识别开关的显示问题。([#254](https://github.com/Zleap-AI/SAG-Wiki/issues/254))
+- **深入检索**按选定范围计算扩词权重和候选排序，减少小范围检索的重复统计，避免其他目录的内容影响结果。([#249](https://github.com/Zleap-AI/SAG-Wiki/issues/249) · [#250](https://github.com/Zleap-AI/SAG-Wiki/issues/250))
+- 修复 DeepSeek 在检索或阅读资料后因缺少思考内容而返回 HTTP 400 的问题。
+- 问答时检测模型持续重复的思考内容。支持关闭思考的服务会保留已有检索结果，临时关闭思考并重试一次。
+
+### English
+
+- Fixed an intermittent CLI error that reported a folder as removed when adding a parent and child folder at the same time.
+- Move individual files to the system trash on desktop. Sign in with a web access code to delete files, empty folders or remove entire folders in the Web workspace. API keys require a separate deletion grant. ([#251](https://github.com/Zleap-AI/SAG-Wiki/issues/251))
+- Manage web access codes on the host only. Anonymous visitors can no longer change settings or manage API keys.
+- Deep search now shows the current step and elapsed time on two lines in the main window, with round and batch progress when applicable. ([#247](https://github.com/Zleap-AI/SAG-Wiki/issues/247))
+- Open indexed Markdown conversions directly from image previews. Fixed the alignment of the MinerU recognition switches. ([#254](https://github.com/Zleap-AI/SAG-Wiki/issues/254))
+- **Deep search** now uses the selected scope for query expansion and candidate ranking. It reuses statistics for narrow searches and keeps changes in unrelated folders from affecting those calculations. ([#249](https://github.com/Zleap-AI/SAG-Wiki/issues/249) · [#250](https://github.com/Zleap-AI/SAG-Wiki/issues/250))
+- Fixed a DeepSeek HTTP 400 error caused by missing reasoning after a search or document read.
+- Q&A now detects repeated reasoning across models. On supported services, SAG Wiki keeps the search results and retries once with thinking off.
+
+## 1.0.1
+
+- **新增「发现」页面**（自 1.0.0 起可用）。浏览近期资讯，按分类查找网站。订阅后，文章会自动保存到本地，方便离线阅读、搜索和提问。
+- **优化检索性能**，缩短搜索和问答时的检索等待时间。
+
+### English
+
+- **New Discover page** (available since 1.0.0). Browse recent stories and find websites by category. Subscribe to save articles locally for offline reading, search, and Q&A.
+- **Faster retrieval** reduces wait times in Search and Q&A.
+
+## 1.0.0
+
+- **大模型并行解析 PDF**：选用问答模型时，可在文件设置中将同一份 PDF 的并行页数设为 1–4。索引详情显示正在识别的页码，结果按原页序合并。
+- **发现**：新增发现页，支持浏览近期资讯、分类网站和搜索订阅源，根据语言自动匹配中英文内容。
+- **发布网站**：支持将本地 Markdown 文件夹发布为网站和 RSS，提供简洁列表、图文博客、知识库三种主题，支持自定义图标、密码保护和专属订阅链接，每小时自动同步文件的新增、修改和删除。
+- **订阅网站**：订阅的文章和图片自动保存到本地，支持离线阅读、搜索和问答，每小时增量同步，保留用户已编辑的内容。
+- **本地文件预览**：支持直接预览 PDF 原始排版、图片、音视频及常见文档，未索引的文件仍以灰色显示。
+- **文件排序**：支持按名称或修改时间排序。订阅和已发布的文件夹默认显示最近更新的文件，子文件夹按其中最近修改的文件排序。
+- **文件夹管理**：移除文件夹时可同时将原文件移入系统废纸篓或回收站。
+- **数学公式渲染修复**：修复多编号公式、OCR 识别异常及 HTML 表格内数学公式的显示问题。
+- **长文档与 Markdown 问答配图优化**：MinerU 单文档配图上限提升至 4,000 张，改善长文档配图缺失、图注错配和 Markdown 引用图片遗漏的问题。
+- **配置迁移**：可将应用设置、模型密钥、网站管理密钥和订阅凭证导出为备份，在新电脑导入。密码保护可选。
+- **模型设置支持自定义请求头**：问答模型和 Jev 模型卡片可填写额外的请求头（每行一个 `名称: 值`），用于要求 `x-opencode-session` 等协议头的第三方兼容接口；请求头随问答、测试连接、获取模型列表和图片解析发送，网页端不可见也不可修改。
+- 自建 Luna 决策模型可以使用完整的 `/v1/decisions` 地址测试连接，并为检索结果评分。([#238](https://github.com/Zleap-AI/SAG-Wiki/issues/238))
+
+### English
+
+- **Concurrent PDF parsing with answer models**: choose 1–4 pages to recognize at once in File settings. Index details show which pages are being recognized, and results are merged in their original page order.
+- **Discover**: Browse recent stories, explore websites by category and search for feeds, with content recommendations tailored to Chinese and English users.
+- **Website publishing**: Publish local Markdown folders as websites with RSS. Choose from three themes, customize icons, set passwords and create dedicated subscription links. File changes sync hourly.
+- **Website subscriptions**: Save articles and images locally for offline reading, search and Q&A. Hourly incremental updates preserve local edits.
+- **Local file previews**: Preview original PDF layouts, images, audio, video and common documents. Unindexed files remain gray.
+- **File sorting**: Sort by name or modification time. Subscribed and published folders show the newest files first by default. Subfolders are ordered by the most recently modified file inside them.
+- **Folder management**: Optionally move original files to the system trash when removing a folder.
+- **Math rendering fixes**: Improved rendering of multi-tag equations, OCR-generated formulas and equations inside HTML tables.
+- **Figure retrieval improvements**: Increased the MinerU limit to 4,000 figures per document and improved figure retrieval and caption matching for long documents and Markdown files.
+- **Configuration transfer**: Back up app settings, model keys, site management keys and subscription credentials and import them on another computer. Password protection is optional.
+- **Custom request headers in model settings**: the answer and Jev model cards accept extra request headers (one `Name: Value` per line) for OpenAI-compatible services that require headers such as `x-opencode-session`; the headers are sent with answers, connection tests, model list fetches and image parsing, and the web client cannot read or change them.
+- Self-hosted Luna decision models now support connection tests and retrieval scoring when configured with a full `/v1/decisions` endpoint. ([#238](https://github.com/Zleap-AI/SAG-Wiki/issues/238))
+
 ## 0.4.10
 
 - **问答与引用展示来源图片**：MinerU、Docling 解析的 PDF、Word 等文档会保留图表，回答按引用顺序列出相关图片并标注来源和页码；点击可放大浏览，引用原文顶部也会显示片段图片。
 - **Markdown 本地图片进入回答**：源文档中的相对路径图片会显示在回答的图片来源中；外部链接图片仍然不会自动加载。
 - **图片与转换结果同批发布**：图片保存在转换目录旁的 `.sag-figures`，与正文一起发布和清理；回答引用过的图片另存应用数据目录的私有副本，清空对话或清除所有数据时一并删除。
 - **笔记保留引用图片**：保存为笔记时，引用的图片复制到笔记旁的 `.assets` 目录，并在正文后列出，笔记可单独阅读。
+- **问答附图内嵌模式与流式实时显示**：插图默认按编号或引用位置内嵌到对应段落和表格下方，可在「设置 → 问答设置 → 插图显示」切换至文末图库；回答流式输出期间实时显示引用图片，内嵌模式随段落、列表项与表格完成即时落位且保持平滑不闪烁。
+- **本地 MinerU 命令行解析**：文档解析设置新增“本地 MinerU”选项，无需密钥或上传文件即可调用本机 MinerU 4（`mineru-kit`）与 MinerU 2/3（`mineru`）解析文档，自动识别命令代际并复用本地图片资源管理；网页端禁止修改或测试本机命令。
+- **大型 Markdown 文档渐进阅读**：从文件列表以查看模式打开大型 Markdown 文档时改用渐进阅读器按需加载，点击编辑时再加载富文本编辑器且不重复读取正文。
+- **单文件重新索引与导入文件**：文件列表支持对单个文件强制重新解析与索引（保留健康索引直至替换完成），支持直接向已加入的文件夹或子目录导入本地文件，同时增强服务通信帧容错与 Windows 图片路径兼容。
+- **数学公式渲染与文档编辑修复**：打开 Markdown 文档的查看与编辑模式现在直接渲染行内与独立数学公式（编辑模式下双击可原地修改 TeX 并保留原分隔符）；修复了问答与阅读视图中带尾随编号/标点的公式跨段吞并、行内 `$$…$$`/`\[…\]`、`$ … $`、数字公式、有序列表和表格内公式、`<…>` 原文保护误转代码块、大文档公式段落回退源码以及搜索高亮破坏公式结构等问题。
+- **思考过程保持稳定**：推理模型在思考阶段重复返回空正文增量时，界面不再在“思考中”和“正在生成回答”之间反复切换，当前思考块保持展开，不再反复收起和重放展开动画。
+- **长对话不再反复压缩上下文**：本轮已取得工具证据、上下文接近预算但仍能容纳时，应用停止继续检索并依据已有证据作答，不再把本轮证据压成摘要后重新检索，减少问答等待时间。
+- **MCP 工具参数恢复与大结果分页**。SAG 在确认前检查工具参数是否为 JSON 对象，格式有误时把原因交给模型修正。外部 MCP 的大结果先返回预览，符合大小限制的完整结果会保存在本地，供模型按需分页读取。
 
 ### English
 
@@ -13,6 +209,14 @@
 - **Local Markdown pictures in answers**: relative images of source documents appear among an answer's figures; external image links are still never loaded automatically.
 - **Pictures publish with the converted text**: they live in `.sag-figures` beside converted files and are replaced or removed together with the text. Pictures cited by an answer are also copied into the application data directory and removed when conversations or all data are cleared.
 - **Notes keep cited pictures**: saving an answer as a note copies its pictures into an `.assets` folder beside the note and lists them after the answer, so the note reads on its own.
+- **Inline figure display and live figure streaming**: Figures appear inline beneath matching paragraphs, list items or tables by default. Choose **Gallery** in **Settings → Chat settings → Figure display** to group them below the answer. Cited figures stream live during answer generation—appearing in the gallery immediately and promoting inline beneath settled blocks without flicker or reloads.
+- **Local MinerU CLI parsing**: document parsing settings add a **Local MinerU** provider that runs locally installed MinerU 4 (`mineru-kit`) or MinerU 2/3 (`mineru`) without API keys or cloud uploads, with automatic generation detection and shared local figure storage; web clients are blocked from modifying or testing local commands.
+- **Progressive reading for large Markdown files**: opening large Markdown files from the Files view in view mode now uses the progressive reader and defers `RichEditor` initialization until editing is requested without re-reading the document.
+- **Per-file reindexing and file import**: files can be individually re-converted and reindexed without erasing healthy index entries, local files can be imported directly into registered folders and subfolders, and wire framing resilience plus Windows figure path handling are improved.
+- **Math formula rendering and Markdown editor fixes**: opening Markdown files now renders inline and display formulas in both View and Edit modes (double-click in Edit mode to edit TeX in place while preserving delimiters); fixed cross-block swallowing on display formulas with trailing tags or punctuation, inline `$$…$$`/`\[…\]`, inner-spaced `$ … $`, numeric inline math, formulas inside ordered lists and tables, angle-bracket expressions inside display math, large-document source fallback on math-heavy sections, and search highlights mutating KaTeX markup.
+- **Steady thinking panel**: when a reasoning model repeats empty content deltas during the thinking phase, the interface no longer flips between "thinking" and "generating answer" on every chunk, and the current thinking block stays open instead of collapsing and replaying its animation.
+- **No repeated compaction in long turns**: when a turn already has tool evidence and the context is close to the budget but still fits, the app stops retrieving and answers from that evidence instead of summarizing the evidence away and fetching the same files again, reducing the wait for an answer.
+- **MCP argument recovery and large results**. SAG checks that tool arguments are a JSON object before requesting confirmation and reports invalid arguments to the model for correction. Large external MCP results are previewed first, with eligible full results saved locally for paginated reads.
 
 ## 0.4.9
 

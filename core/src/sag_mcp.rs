@@ -77,10 +77,11 @@ pub struct SagTools {
     pub data_dir: PathBuf,
     pub settings: Settings,
     pub scope: Vec<String>,
+    pub(crate) created_files: Option<crate::local_tools::CreatedFiles>,
     pub references: Vec<String>,
     pub enabled: Vec<String>,
     pub cancel: CancellationToken,
-    pub progress: Arc<dyn Fn(&str, usize) + Send + Sync>,
+    pub progress: Arc<dyn Fn(&str, usize, Option<crate::types::SearchProgress>) + Send + Sync>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -319,7 +320,14 @@ impl SagTools {
         if args.length == 0 {
             bail!("length 必须大于 0")
         }
-        let path = self.selected_paths(Some(&args.path))?.remove(0);
+        let requested = Path::new(&args.path);
+        let path = if self.created_files.as_ref().is_some_and(|files| files.lock().unwrap().contains(requested)) {
+            let path = self.store.authorize(requested)?;
+            if path != requested { bail!("文件路径已变更，请重新选择"); }
+            path
+        } else {
+            self.selected_paths(Some(&args.path))?.remove(0)
+        };
         if !path.is_file() {
             bail!("read 需要文件路径")
         }
@@ -403,6 +411,62 @@ impl SagTools {
             sources,
         ))
     }
+    fn grep_may_match(path: &Path, regex: &regex::Regex) -> Result<bool> {
+        // visit checked the selected root, exclusions and ignore files. Leave
+        // redirects and converted documents to the full authorization path.
+        if crate::docling::is_source(path) || crate::docling::in_output(path)
+            || path.canonicalize()? != path { return Ok(true); }
+        let raw = fs::read(path)?;
+        let body = crate::document_text::read_borrowed(path, &raw)?;
+        Ok(regex.is_match(&body))
+    }
+
+    // Screen ordinary files in parallel. Keep path order for pagination and run
+    // the normal authorization, conversion and range checks on every possible hit.
+    fn grep_files(
+        &self,
+        paths: Vec<PathBuf>,
+        pattern: &Option<Pattern>,
+        regex: &regex::Regex,
+        mut check: impl FnMut(&Path) -> Result<bool>,
+    ) -> Result<()> {
+        let workers = std::thread::available_parallelism().map_or(4, usize::from)
+            .min(self.settings.runtime.query_workers).clamp(1, 12);
+        const BATCH: usize = 256;
+        let mut batch = Vec::with_capacity(BATCH);
+        let flush = |batch: &mut Vec<(PathBuf, Result<bool>)>, check: &mut dyn FnMut(&Path) -> Result<bool>| -> Result<bool> {
+            if batch.is_empty() { return Ok(true); }
+            std::thread::scope(|scope| {
+                let size = batch.len().div_ceil(workers);
+                for chunk in batch.chunks_mut(size) {
+                    let regex = regex.clone();
+                    scope.spawn(move || {
+                        for (path, hit) in chunk {
+                            if self.cancel.is_cancelled() { break; }
+                            *hit = Self::grep_may_match(path, &regex);
+                        }
+                    });
+                }
+            });
+            for (path, hit) in batch.drain(..) {
+                if self.cancel.is_cancelled() { bail!("已停止") }
+                if hit? && !check(&path)? { return Ok(false); }
+            }
+            Ok(true)
+        };
+        self.visit(paths, true, |path, base, metadata| {
+            if !metadata.is_file() || !text::is_supported(path) || !Self::matches(pattern, path, base) { return Ok(true); }
+            // Process large files one at a time instead of multiplying peak memory by worker count.
+            if workers == 1 || metadata.len() > 1024 * 1024 {
+                return Ok(flush(&mut batch, &mut check)? && check(path)?);
+            }
+            batch.push((path.to_owned(), Ok(false)));
+            Ok(batch.len() < BATCH || flush(&mut batch, &mut check)?)
+        })?;
+        flush(&mut batch, &mut check)?;
+        Ok(())
+    }
+
     fn grep(&self, args: GrepArgs, table_rows: bool) -> Result<Output> {
         if args.query.is_empty() || args.query.chars().count() > TEXT_LIMIT || args.length == 0 {
             bail!("query 长度必须为 1–2000 字符，length 必须大于 0")
@@ -418,8 +482,7 @@ impl SagTools {
         let mut more = false;
         let mut remaining = TEXT_LIMIT;
         let mut truncated = false;
-        self.visit(paths, true, |path,base,metadata| {
-            if !metadata.is_file() || !text::is_supported(path) || !Self::matches(&pattern,path,base) { return Ok(true) }
+        self.grep_files(paths, &pattern, &regex, |path| {
             let mut allowed = vec![];
             let Some(document) = self.store.matching_document(path, |body| {
                 allowed = text::indexable_ranges(body, path);
@@ -479,6 +542,130 @@ impl SagTools {
             sources,
         ))
     }
+    // File searches share scored results across the desktop and both HTTP transports.
+    // Agent evidence requests use a separate cache entry and retain their own top_k.
+    pub(crate) async fn search_files(&self, query: &str, files_only: bool, allowed: Option<&(dyn Fn(&Candidate) -> bool + Sync)>) -> Result<retrieval::SearchOutput> {
+        let scope = if files_only {
+            SearchScope::Files(&self.scope)
+        } else {
+            SearchScope::Paths(&self.scope)
+        };
+        self.ranked_search(query.trim(), scope, &[], &self.settings.retrieval, retrieval::ResultMode::Files, allowed).await
+    }
+
+    async fn ranked_search(
+        &self,
+        query: &str,
+        search_scope: SearchScope<'_>,
+        refs: &[String],
+        options: &Retrieval,
+        result_mode: retrieval::ResultMode,
+        allowed: Option<&(dyn Fn(&Candidate) -> bool + Sync)>,
+    ) -> Result<retrieval::SearchOutput> {
+        let version = self.store.version()?;
+        let key = models::jev_secret(&self.data_dir, &self.settings.jev)?;
+        let mut scope = search_scope.paths().to_vec();
+        if result_mode == retrieval::ResultMode::Files && !search_scope.files_only() {
+            if scope.is_empty() {
+                scope = self.store.registered_root_paths()?;
+            }
+            scope.sort();
+            scope.dedup();
+        }
+        let cache_key = store::JevResultKey {
+            result_mode,
+            query: query.to_owned(),
+            scope,
+            files_only: search_scope.files_only(),
+            references: refs.to_vec(),
+            jev_url: self.settings.jev.url.clone(),
+            jev_model: self.settings.jev.model.clone(),
+            jev_auth_mode: self.settings.jev.auth_mode,
+            jev_key_hash: store::hash(key.as_bytes()),
+            candidate_k: options.candidate_k,
+            seed_k: options.seed_k,
+            expansion_term_limit: options.expansion_term_limit,
+            max_hops: options.max_hops,
+            top_k: options.top_k,
+            early_exit_bits: options.early_exit_score.map(f64::to_bits),
+        };
+        let output = if let Some((results, trace)) =
+            self.store.cached_jev_result(version, &cache_key)
+        {
+            retrieval::SearchOutput { results, trace }
+        } else {
+            let http = self
+                .http
+                .client(&self.settings.model_proxy)
+                .map_err(models::DecisionRequestError)?;
+            let tracker = Arc::new(retrieval::SearchProgressTracker::new(
+                options.max_hops + 1,
+            ));
+            let output = match retrieval::retrieve_in_scope_with_details(
+                &self.store,
+                query,
+                search_scope,
+                refs,
+                options,
+                result_mode,
+                &self.cancel,
+                |mut candidates, mut evidence| {
+                    // Recheck both new and carried passages before every external scoring round.
+                    if let Some(allowed) = allowed {
+                        candidates.retain(allowed);
+                        evidence.retain(allowed);
+                    }
+                    let key = &key;
+                    let http = &http;
+                    let tracker = tracker.clone();
+                    let progress = self.progress.clone();
+                    async move {
+                        if candidates.is_empty() { return Ok(Vec::new()); }
+                        models::score_with_runtime_progress(
+                            http,
+                            &self.settings.jev,
+                            key,
+                            query,
+                            candidates,
+                            &evidence,
+                            self.settings.timeout_secs,
+                            &self.settings.runtime,
+                            &self.cancel,
+                            |update| {
+                                let (stage, count, search) = tracker.score(update);
+                                (progress)(stage, count, Some(search));
+                            },
+                        )
+                        .await
+                        .map_err(|error| anyhow::Error::new(models::DecisionRequestError(error)))
+                    }
+                },
+                |update| {
+                    let (stage, count, search) = tracker.retrieval(update);
+                    (self.progress)(stage, count, Some(search));
+                },
+            )
+            .await
+            {
+                Ok(output) => output,
+                Err(err) => {
+                    self.store.clear_jev_cache();
+                    return Err(err);
+                }
+            };
+            if !self.cancel.is_cancelled() && self.store.version()? == version {
+                self.store.cache_jev_result(
+                    version,
+                    cache_key,
+                    output.results.clone(),
+                    output.trace.clone(),
+                );
+            }
+            output
+        };
+        Ok(output)
+    }
+
     pub(crate) async fn execute(&self, name: &str, arguments: Value) -> Result<Output> {
         self.execute_with_scope(name, arguments, false, false).await
     }
@@ -531,80 +718,7 @@ impl SagTools {
             } else {
                 SearchScope::Paths(&scope)
             };
-            let version = self.store.version()?;
-            let key = models::jev_secret(&self.data_dir, &self.settings.jev)?;
-            let cache_key = store::JevResultKey {
-                query: args.query.clone(),
-                scope: scope.clone(),
-                files_only: files_only_scope,
-                references: refs.clone(),
-                jev_url: self.settings.jev.url.clone(),
-                jev_model: self.settings.jev.model.clone(),
-                jev_auth_mode: self.settings.jev.auth_mode,
-                jev_key_hash: store::hash(key.as_bytes()),
-                candidate_k: options.candidate_k,
-                seed_k: options.seed_k,
-                expansion_term_limit: options.expansion_term_limit,
-                max_hops: options.max_hops,
-                top_k: options.top_k,
-                early_exit_bits: options.early_exit_score.map(f64::to_bits),
-            };
-            let output = if let Some((results, trace)) =
-                self.store.cached_jev_result(version, &cache_key)
-            {
-                retrieval::SearchOutput { results, trace }
-            } else {
-                let http = self
-                    .http
-                    .client(&self.settings.model_proxy)
-                    .map_err(models::DecisionRequestError)?;
-                let output = match retrieval::retrieve_in_scope(
-                    &self.store,
-                    &args.query,
-                    search_scope,
-                    &refs,
-                    &options,
-                    &self.cancel,
-                    |candidates, evidence| {
-                        let key = &key;
-                        let query = &args.query;
-                        let http = &http;
-                        async move {
-                            models::score_with_runtime(
-                                http,
-                                &self.settings.jev,
-                                key,
-                                query,
-                                candidates,
-                                &evidence,
-                                self.settings.timeout_secs,
-                                &self.settings.runtime,
-                                &self.cancel,
-                            )
-                            .await
-                            .map_err(|error| anyhow::Error::new(models::DecisionRequestError(error)))
-                        }
-                    },
-                    |stage, count| (self.progress)(stage, count),
-                )
-                .await
-                {
-                    Ok(output) => output,
-                    Err(err) => {
-                        self.store.clear_jev_cache();
-                        return Err(err);
-                    }
-                };
-                if !self.cancel.is_cancelled() && self.store.version()? == version {
-                    self.store.cache_jev_result(
-                        version,
-                        cache_key,
-                        output.results.clone(),
-                        output.trace.clone(),
-                    );
-                }
-                output
-            };
+            let output = self.ranked_search(&args.query, search_scope, &refs, &options, retrieval::ResultMode::Passages, None).await?;
             let mut locations = vec![];
             let mut sources = vec![];
             let mut documents = std::collections::HashMap::new();
@@ -743,6 +857,7 @@ pub(crate) mod tests {
         let store = Arc::new(Store::open(&dir.path().join("test.sqlite")).unwrap());
         store.add_root(&root).unwrap();
         let tools = SagTools {
+            created_files: None,
             store,
             http: Arc::new(crate::model_http::ModelHttp::default()),
             data_dir: dir.path().to_owned(),
@@ -751,7 +866,7 @@ pub(crate) mod tests {
             references: vec![],
             enabled: NAMES.iter().map(|name| (*name).into()).collect(),
             cancel: CancellationToken::new(),
-            progress: Arc::new(|_, _| {}),
+            progress: Arc::new(|_, _, _| {}),
         };
         (dir, tools, root)
     }
@@ -1013,6 +1128,26 @@ pub(crate) mod tests {
             offset = next;
         }
         assert_eq!(combined, body);
+    }
+
+    #[test]
+    fn parallel_grep_preserves_order_and_pagination_across_batches() -> Result<()> {
+        let (_dir, mut tools, root) = fixture();
+        for i in 0..270 {
+            let body = if i % 17 == 0 { "中文 ASTRA" } else { "other" };
+            fs::write(root.join(format!("{i:03}.md")), body)?;
+        }
+        fs::write(root.join("270.md"), "![alt](https://example.org/astra)")?;
+        fs::write(root.join("271.md"), "astra")?;
+        let args = json!({"query":"Astra","pattern":"*.md","offset":14,"length":3});
+        tools.settings.runtime.query_workers = 1;
+        let expected = tools.grep(serde_json::from_value(args.clone())?, false)?;
+        tools.settings.runtime.query_workers = 4;
+        let actual = tools.grep(serde_json::from_value(args)?, false)?;
+        assert_eq!(actual.sources.len(), 3);
+        assert_eq!(actual.sources[2].title, "271.md");
+        assert_eq!(serde_json::to_value(actual)?, serde_json::to_value(expected)?);
+        Ok(())
     }
 
     #[tokio::test]

@@ -7,7 +7,101 @@ description: "Major features and improvements by version."
 
 Major changes by version. See the feature guides for instructions and the [Installation page](/en/docs/installation) for downloads.
 
-<span data-docs-changelog-sha="2f84697a49d3c0a068eba2a81198f61600697da014dfef680e9503b34865ca35" aria-hidden="true" />
+<span data-docs-changelog-sha="dbb9031b548365ad8fda736352c2a664aff8bcc5e24ce8df61b7a5469978b9dc" aria-hidden="true" />
+
+## 1.2.0
+
+- **Scheduled tasks** can combine local files, web pages and MCP tools in one report. Create, edit and track tasks in desktop chat.
+- **Chat** now supports skills, saving illustrated notes, and editing files. Queue a new message or use it to steer the current task. Long chats can be compacted automatically or manually.
+- **Image parsing** can use MinerU, Docling, or a vision model on its own. In combined mode, MinerU or Docling extracts text and tables first, then the model adds missing visual details.
+- **Import multiple web pages** on desktop. Open a folder and choose **New document → Import links** to save each page as Markdown and download its images.
+- **Q&A conversations** are grouped by date and load in batches as you scroll. Search all conversations, delete several at once, or undo a deletion. Select **New chat** in the upper right to start a new conversation.
+- **Search** results are now consistent across the app, API, and MCP, and repeated searches are faster.
+- A **local decision tree** ranks quick search results and selects relevant passages for deep search.
+
+## 1.1.2
+
+- Choose **Always allow** when approving an **MCP tool** on desktop to skip future prompts for all enabled tools on that server.
+- The sidebar now shows **indexing status** on one line. Click to view progress, check errors, and retry failed files.
+- Use the new **update button** at the bottom of the sidebar to download an update and track its progress. The app installs the verified update and restarts automatically.
+
+## 1.1.1
+
+- Choose from **20 document themes**, including academic papers, official notices, and reports. Import Typora themes or customize the CSS.
+- Select Aa in a **Markdown preview** to change the theme, font size, or window width. The three width options and other preferences stay in sync with Appearance settings.
+- The new **MCP** tool `show-image` opens images in authorized folders, including images linked from Markdown.
+- Use `sag find` in the **CLI** or `find-files` in **MCP** to find files and folders by name or extension. Images need no separate index.
+- The updated **Quick Start** covers data imports, website subscriptions, notes, search, and Q&A.
+- Fixed incorrect rendering of some HTML tables in documents converted by **MinerU**.
+- Fixed subscription folders appearing empty after switching between light and dark modes. Q&A now hides auto-generated hash filenames below images.
+
+## 1.1.0
+
+- **File management** now supports multi-select, drag and drop, copy, cut, paste, and in-folder search.
+- **Removal and deletion** work the same way for files and folders. Right-click a removed item to add it back to the library.
+- **Large folders** load more efficiently. SAG Wiki can reuse existing indexes when you copy or move files.
+- **Document previews** have a simpler reading toolbar and a shortcut to open the original file.
+- The **image viewer** supports swiping between images, with smoother zooming and transitions.
+- Drag **home tabs** in Settings to reorder them.
+- **Scheduled tasks** let you locate output files and remove individual result entries.
+- Download individual articles in **Discover** and manage published sites directly from their folders.
+- The **user guide** now covers Linux and NAS storage setup and library migration.
+
+## 1.0.5
+
+- **Highlight and save excerpts** or ask a question about selected text as you read. Excerpts from the same source go into one Markdown file. Click a highlight to add a thought without changing the source file.
+- Type `@` in the Markdown editor to find and cite a file or passage, or paste a copied reference. Manual references are numbered in order of appearance. Click a citation in a Q&A note to jump to the source passage.
+- The new **document map** uses Markdown headings to build an outline locally without a model. Add or remove headings, edit section text, format headings and body text, and save changes to the original file.
+- **Back up and restore a knowledge base** on desktop, including settings, the index, conversations and scheduled tasks. You can include indexed source files, the conversion cache and model API keys. Including keys requires a backup password.
+- **Preview Markdown** in a dialog. Select **Edit** to expand the preview into the full editor and save to return to the preview. When viewing a converted document, click ↗ to open the original file.
+- **Grid view** shows image thumbnails in Files. SAG Wiki remembers your last choice of list or grid view across folders.
+- Web chat can use **MCP tools** enabled on the host for the selected model. When the access code is off, anyone who can reach the web app can use those tools.
+- Select **Use URL as entered** for a custom decision model to keep the full endpoint path. Automatic URL completion remains the default.
+
+## 1.0.4
+
+- On desktop, right-click a local folder and choose **Rename**. SAG Wiki updates the index and scheduled task paths automatically, so you don't need to add the folder again.
+- Fixed an issue that could interrupt answers when the model searched the knowledge base with a photo attached to the question.
+- Fixed an issue on Windows that prevented websites and RSS feeds from including local images referenced by relative paths in Markdown.
+
+## 1.0.3
+
+- **Scheduled tasks** turn files from selected folders into illustrated Markdown reports on a schedule. You can save custom templates and preview drafts as they stream.
+- The new `sag read` CLI command and MCP `read` tool let you use paths and line numbers from search results to read indexed documents a page at a time.
+- In **Settings → General**, choose which tabs to show and which one opens at startup. At least one tab must remain visible. Scheduled tasks and subscription sync continue when you hide Tasks or Discover.
+- On desktop, open a folder and create a subfolder next to **New document** or from the context menu. You can also create subfolders in the folder tree when choosing task sources and destinations.
+- Enable **Cost estimates** in **Model settings** for answers, search summaries, trial drafts and task runs.
+
+## 1.0.2
+
+- Fixed an intermittent CLI error that reported a folder as removed when adding a parent and child folder at the same time.
+- Move individual files to the system trash on desktop. Sign in with a web access code to delete files, empty folders or remove entire folders in the Web workspace. API keys require a separate deletion grant. ([#251](https://github.com/Zleap-AI/SAG-Wiki/issues/251))
+- Manage web access codes on the host only. Anonymous visitors can no longer change settings or manage API keys.
+- Deep search now shows the current step and elapsed time on two lines in the main window, with round and batch progress when applicable. ([#247](https://github.com/Zleap-AI/SAG-Wiki/issues/247))
+- Open indexed Markdown conversions directly from image previews. Fixed the alignment of the MinerU recognition switches. ([#254](https://github.com/Zleap-AI/SAG-Wiki/issues/254))
+- **Deep search** now uses the selected scope for query expansion and candidate ranking. It reuses statistics for narrow searches and keeps changes in unrelated folders from affecting those calculations. ([#249](https://github.com/Zleap-AI/SAG-Wiki/issues/249) · [#250](https://github.com/Zleap-AI/SAG-Wiki/issues/250))
+- Fixed a DeepSeek HTTP 400 error caused by missing reasoning after a search or document read.
+- Q&A now detects repeated reasoning across models. On supported services, SAG Wiki keeps the search results and retries once with thinking off.
+
+## 1.0.1
+
+- **New Discover page** (available since 1.0.0). Browse recent stories and find websites by category. Subscribe to save articles locally for offline reading, search, and Q&A.
+- **Faster retrieval** reduces wait times in Search and Q&A.
+
+## 1.0.0
+
+- **Concurrent PDF parsing with answer models**: choose 1–4 pages to recognize at once in File settings. Index details show which pages are being recognized, and results are merged in their original page order.
+- **Discover**: Browse recent stories, explore websites by category and search for feeds, with content recommendations tailored to Chinese and English users.
+- **Website publishing**: Publish local Markdown folders as websites with RSS. Choose from three themes, customize icons, set passwords and create dedicated subscription links. File changes sync hourly.
+- **Website subscriptions**: Save articles and images locally for offline reading, search and Q&A. Hourly incremental updates preserve local edits.
+- **Local file previews**: Preview original PDF layouts, images, audio, video and common documents. Unindexed files remain gray.
+- **File sorting**: Sort by name or modification time. Subscribed and published folders show the newest files first by default. Subfolders are ordered by the most recently modified file inside them.
+- **Folder management**: Optionally move original files to the system trash when removing a folder.
+- **Math rendering fixes**: Improved rendering of multi-tag equations, OCR-generated formulas and equations inside HTML tables.
+- **Figure retrieval improvements**: Increased the MinerU limit to 4,000 figures per document and improved figure retrieval and caption matching for long documents and Markdown files.
+- **Configuration transfer**: Back up app settings, model keys, site management keys and subscription credentials and import them on another computer. Password protection is optional.
+- **Custom request headers in model settings**: the answer and Jev model cards accept extra request headers (one `Name: Value` per line) for OpenAI-compatible services that require headers such as `x-opencode-session`; the headers are sent with answers, connection tests, model list fetches and image parsing, and the web client cannot read or change them.
+- Self-hosted Luna decision models now support connection tests and retrieval scoring when configured with a full `/v1/decisions` endpoint. ([#238](https://github.com/Zleap-AI/SAG-Wiki/issues/238))
 
 ## 0.4.10
 
@@ -15,6 +109,14 @@ Major changes by version. See the feature guides for instructions and the [Insta
 - **Local Markdown pictures in answers**: relative images of source documents appear among an answer's figures; external image links are still never loaded automatically.
 - **Pictures publish with the converted text**: they live in `.sag-figures` beside converted files and are replaced or removed together with the text. Pictures cited by an answer are also copied into the application data directory and removed when conversations or all data are cleared.
 - **Notes keep cited pictures**: saving an answer as a note copies its pictures into an `.assets` folder beside the note and lists them after the answer, so the note reads on its own.
+- **Inline figure display and live figure streaming**: Figures appear inline beneath matching paragraphs, list items or tables by default. Choose **Gallery** in **Settings → Chat settings → Figure display** to group them below the answer. Cited figures stream live during answer generation—appearing in the gallery immediately and promoting inline beneath settled blocks without flicker or reloads.
+- **Local MinerU CLI parsing**: document parsing settings add a **Local MinerU** provider that runs locally installed MinerU 4 (`mineru-kit`) or MinerU 2/3 (`mineru`) without API keys or cloud uploads, with automatic generation detection and shared local figure storage; web clients are blocked from modifying or testing local commands.
+- **Progressive reading for large Markdown files**: opening large Markdown files from the Files view in view mode now uses the progressive reader and defers `RichEditor` initialization until editing is requested without re-reading the document.
+- **Per-file reindexing and file import**: files can be individually re-converted and reindexed without erasing healthy index entries, local files can be imported directly into registered folders and subfolders, and wire framing resilience plus Windows figure path handling are improved.
+- **Math formula rendering and Markdown editor fixes**: opening Markdown files now renders inline and display formulas in both View and Edit modes (double-click in Edit mode to edit TeX in place while preserving delimiters); fixed cross-block swallowing on display formulas with trailing tags or punctuation, inline `$$…$$`/`\[…\]`, inner-spaced `$ … $`, numeric inline math, formulas inside ordered lists and tables, angle-bracket expressions inside display math, large-document source fallback on math-heavy sections, and search highlights mutating KaTeX markup.
+- **Steady thinking panel**: when a reasoning model repeats empty content deltas during the thinking phase, the interface no longer flips between "thinking" and "generating answer" on every chunk, and the current thinking block stays open instead of collapsing and replaying its animation.
+- **No repeated compaction in long turns**: when a turn already has tool evidence and the context is close to the budget but still fits, the app stops retrieving and answers from that evidence instead of summarizing the evidence away and fetching the same files again, reducing the wait for an answer.
+- **MCP argument recovery and large results**. SAG checks that tool arguments are a JSON object before requesting confirmation and reports invalid arguments to the model for correction. Large external MCP results are previewed first, with eligible full results saved locally for paginated reads.
 
 ## 0.4.9
 

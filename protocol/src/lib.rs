@@ -1,5 +1,6 @@
 pub mod about_links;
 pub mod agent_artifacts;
+pub mod scheduled;
 pub mod chat_import;
 pub mod online_import;
 pub use chat_import::*;
@@ -74,6 +75,8 @@ pub struct QueryOutput {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SearchSummary {
+    #[serde(default)]
+    pub model: String,
     pub text: String,
     pub evidence: Vec<Candidate>,
     pub context: AnswerContext,
@@ -178,12 +181,19 @@ pub struct ActiveSegment {
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SegmentProgress {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<SegmentProgressUnit>,
     pub total: usize,
     pub completed: usize,
     pub active: Vec<ActiveSegment>,
     pub waiting_local: usize,
     pub failed: usize,
     pub cancelled: usize,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SegmentProgressUnit {
+    Page,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IndexConversion {
@@ -276,6 +286,7 @@ pub enum ServiceEvent {
     AppError(String),
     QueryProgress(Progress),
     DocumentFoldProgress(FoldProgress),
+    TaskPreviewDelta { id: String, text: String },
     ToolApproval(ToolApproval),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -288,6 +299,7 @@ pub struct EventEnvelope {
 pub enum Operation {
     Api { action: ApiAction },
     OnlineImport { action: online_import::Action },
+    ScheduledTasks { action: scheduled::Action },
     AgentArtifacts { action: agent_artifacts::Action },
     DoclingStatus,
     InstallDocling,
@@ -315,6 +327,10 @@ pub enum Operation {
     ListRoots,
     ListEntries {
         path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder_times: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_removed: Option<bool>,
     },
     SearchQuick {
         id: String,
@@ -332,6 +348,13 @@ pub enum Operation {
     ReadDocument {
         path: String,
     },
+    PreviewPdfPage {
+        path: String,
+        index: usize,
+    },
+    PreviewDocument {
+        path: String,
+    },
     ReadHelpDocument {
         path: String,
     },
@@ -346,7 +369,7 @@ pub enum Operation {
     SaveChatImportSchedule { source: ChatSource, schedule: ChatImportSchedule },
     ListChatSessions { source: ChatSource, source_root: Option<String>, #[serde(default)] query: ChatListQuery },
     PreviewChatImport { source: ChatSource, source_root: String, paths: Vec<String>, include_tools: bool },
-    ImportChatSessions { source: ChatSource, source_root: String, sessions: Vec<ChatSession>, include_tools: bool },
+    ImportChatSessions { source: ChatSource, source_root: String, sessions: Vec<ChatSession>, include_tools: bool, destination: Option<String> },
     AddRoot {
         path: String,
     },
@@ -362,7 +385,24 @@ pub enum Operation {
         options: FolderIndexOptions,
         rebuild: bool,
     },
+    RenameFile {
+        path: String,
+        name: String,
+    },
+    RenameFolder {
+        path: String,
+        name: String,
+    },
     RemoveRoot {
+        path: String,
+    },
+    TrashFolder {
+        path: String,
+    },
+    TrashFile {
+        path: String,
+    },
+    ClearFolder {
         path: String,
     },
     RemovedDirectories,
@@ -378,6 +418,24 @@ pub enum Operation {
     },
     ReindexAll,
     RetryFailedIndexes,
+    /// Reindex selected files only, healthy or not.
+    ReindexFile {
+        path: String,
+    },
+    /// Move selected siblings to another library folder without replacing files.
+    MoveEntries {
+        folder: String,
+        paths: Vec<String>,
+    },
+    CopyEntries {
+        root: String,
+        paths: Vec<String>,
+    },
+    /// Copy external files and directories into a library folder and index the copies.
+    ImportFiles {
+        root: String,
+        paths: Vec<String>,
+    },
     GetIndexStatus,
     GetIndexHistory,
     GetIndexHistoryLog {
@@ -446,6 +504,14 @@ pub enum Operation {
         credentials: Option<McpCredentials>,
     },
     ListConversations,
+    ConversationPage {
+        help: bool,
+        offset: usize,
+        limit: Option<usize>,
+        query: Option<String>,
+    },
+    GetConversation { id: String },
+    SetConversationsDeleted { ids: Vec<String>, deleted: bool },
     ClearConversations,
     ClearAllData,
     EditConversation {
@@ -466,9 +532,11 @@ pub enum Operation {
         question: String,
         results: Vec<Candidate>,
     },
+    SteerQuery { id: String, instruction: String },
     CancelQuery {
         id: String,
     },
+    AlwaysAllowTool { id: String },
     ResolveToolApproval {
         id: String,
         allow: bool,
@@ -497,6 +565,8 @@ pub enum Operation {
     },
     AuthorizePath {
         path: String,
+        #[serde(default)]
+        reveal: bool,
     },
     LoadImage {
         path: String,
@@ -515,6 +585,7 @@ pub enum Operation {
         /// Remember the chosen directory as the default notes folder.
         remember: bool,
     },
+    ExcerptTarget { path: String, create: bool },
     ListNotes {
         scope: Option<String>,
     },
@@ -556,6 +627,7 @@ pub enum Output {
     Settings(Settings),
     McpTools(Vec<McpToolInfo>),
     Conversations(Vec<Conversation>),
+    ConversationPage(Vec<ConversationSummary>),
     Conversation(Conversation),
     Query(QueryOutput),
     SearchSummary(SearchSummary),

@@ -12,14 +12,39 @@ pub enum ReasoningEffort {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CustomSkill {
+    pub name: String,
+    pub description: String,
+    /// Only present on import. Regular settings carry the catalog, not the reference texts.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub files: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModelProfile {
     pub system_prompt: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
     pub sag2_enabled: bool,
+    pub markdown_writing_enabled: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub enabled_skills: Vec<String>,
     pub mcp_servers: Vec<String>,
+    #[serde(deserialize_with = "model_tools")]
     pub mcp_tools: BTreeMap<String, Vec<String>>,
+}
+
+fn model_tools<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, Vec<String>>, D::Error> {
+    let mut tools = BTreeMap::<String, Vec<String>>::deserialize(d)?;
+    if let Some(local) = tools.get_mut("builtin:local") {
+        for name in local {
+            if name == "download" {
+                *name = "fetch".into();
+            }
+        }
+    }
+    Ok(tools)
 }
 impl Default for ModelProfile {
     fn default() -> Self {
@@ -27,6 +52,8 @@ impl Default for ModelProfile {
             system_prompt: String::new(),
             reasoning_effort: None,
             sag2_enabled: true,
+            markdown_writing_enabled: true,
+            enabled_skills: vec![],
             mcp_servers: vec![],
             mcp_tools: BTreeMap::new(),
         }
@@ -73,6 +100,8 @@ pub struct McpToolInfo {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ToolApproval {
+    #[serde(default)]
+    pub scheduled_task: bool,
     pub id: String,
     pub query_id: String,
     pub server_name: String,
@@ -99,6 +128,10 @@ pub struct Entry {
     pub name: String,
     pub directory: bool,
     pub symlink: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EntrySearch {
@@ -213,22 +246,31 @@ pub enum ModelAuthMode {
 #[serde(default)]
 pub struct ModelConfig {
     pub url: String,
+    /// Send Jev requests to the supplied URL without adding an endpoint suffix.
+    pub use_full_url: bool,
     pub model: String,
     pub models: Vec<String>,
     pub has_key: bool,
     pub auth_mode: ModelAuthMode,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Extra request headers for OpenAI-compatible gateways that require them.
+    /// `None` means the settings came from a client that does not know the
+    /// field; saving then keeps the stored headers instead of clearing them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: Option<BTreeMap<String, String>>,
 }
 impl Default for ModelConfig {
     fn default() -> Self {
         Self {
             url: "https://api.302ai.cn/v1".into(),
+            use_full_url: false,
             model: "qwen3.8-flash".into(),
             models: vec!["qwen3.8-flash".into()],
             has_key: false,
             auth_mode: ModelAuthMode::Bearer,
             reasoning_effort: None,
+            headers: None,
         }
     }
 }
@@ -459,6 +501,9 @@ pub struct Settings {
     /// keep the local parser. `document_parser == Vision` already covers photos.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub photo_vision: bool,
+    /// When photo vision is enabled, supplement the parser's output with the model.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub photo_with_parser: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub document_parser_model: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -483,8 +528,11 @@ pub struct Settings {
     pub theme: String,
     pub language: String,
     pub start_page: String,
+    pub hidden_tabs: Option<Vec<String>>,
+    pub tab_order: Vec<String>,
     pub editor_open_mode: EditorOpenMode,
     pub show_answer_sources: bool,
+    pub show_cost_estimates: bool,
     pub editor_size: usize,
     pub show_hidden: bool,
     pub show_index_details: bool,
@@ -503,6 +551,8 @@ pub struct Settings {
     pub search_summary_model: String,
     pub search_summary_sources: usize,
     pub model_profiles: BTreeMap<String, ModelProfile>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub custom_skills: Vec<CustomSkill>,
     pub mcp_servers: Vec<McpServer>,
     #[serde(default)]
     pub notes: NoteSettings,
@@ -516,6 +566,7 @@ impl Default for Settings {
             mineru: crate::mineru::MineruConfig::default(),
             document_parser: None,
             photo_vision: false,
+            photo_with_parser: false,
             document_parser_model: String::new(),
             document_parser_pdf_prompt: String::new(),
             document_parser_image_prompt: String::new(),
@@ -529,18 +580,23 @@ impl Default for Settings {
             answer: ModelConfig::default(),
             jev: ModelConfig {
                 url: "https://api.zleap.com/v1".into(),
+                use_full_url: false,
                 model: "Zev-1".into(),
                 models: vec![],
                 has_key: false,
                 auth_mode: ModelAuthMode::Bearer,
                 reasoning_effort: None,
+                headers: None,
             },
             retrieval: Retrieval::default(),
             theme: "light".into(),
             language: crate::locales::default_interface_language().into(),
             start_page: "ask".into(),
+            hidden_tabs: None,
+            tab_order: Vec::new(),
             editor_open_mode: EditorOpenMode::default(),
             show_answer_sources: true,
+            show_cost_estimates: false,
             editor_size: 15,
             show_hidden: false,
             show_index_details: false,
@@ -561,13 +617,14 @@ impl Default for Settings {
             .map(String::from)
             .collect(),
             timeout_secs: 120,
-            answer_context_tokens: 65536,
+            answer_context_tokens: 0,
             answer_output_tokens: 2048,
             max_tool_calls: 20,
             search_summary_enabled: true,
             search_summary_model: String::new(),
             search_summary_sources: 10,
             model_profiles: BTreeMap::new(),
+            custom_skills: vec![],
             mcp_servers: vec![],
             notes: NoteSettings::default(),
             chat_import_folder: None,
@@ -578,8 +635,10 @@ impl Default for Settings {
 pub struct ContextSummary {
     pub text: String,
     pub covered_turns: usize,
+    #[serde(default)]
+    pub count: usize,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AnswerContext {
     pub limit: usize,
     pub reserved_output: usize,
@@ -676,6 +735,14 @@ pub struct Message {
     pub note_path: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ConversationSummary {
+    pub id: String,
+    pub title: String,
+    pub updated: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Conversation {
     pub id: String,
     pub title: String,
@@ -696,6 +763,23 @@ pub struct ToolProgress {
     pub call: ToolCallRecord,
     pub finished: bool,
 }
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchProgress {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_rounds: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub heartbeat: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Progress {
     pub replace: bool,
@@ -706,6 +790,13 @@ pub struct Progress {
     pub reasoning_block: Option<ReasoningBlock>,
     pub count: usize,
     pub tool: Option<ToolProgress>,
+    /// Newly retrieved passages (with figure metadata attached) streamed as each
+    /// tool call finishes so citations and figure galleries can render live.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<Candidate>,
+    /// Structured deep-search progress and backend liveness heartbeat metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<SearchProgress>,
 }
 
 #[cfg(test)]
@@ -742,14 +833,22 @@ mod default_tests {
         );
     }
     #[test]
-    fn answer_context_defaults_to_64k() {
-        assert_eq!(Settings::default().answer_context_tokens, 65_536);
+    fn answer_context_defaults_to_unlimited() {
+        assert_eq!(Settings::default().answer_context_tokens, 0);
         assert_eq!(
             serde_json::from_str::<Settings>("{}")
                 .unwrap()
                 .answer_context_tokens,
-            65_536
+            0
         );
+    }
+    #[test]
+    fn cost_estimates_require_opt_in() {
+        assert!(!Settings::default().show_cost_estimates);
+        assert!(!serde_json::from_str::<Settings>("{}").unwrap().show_cost_estimates);
+        let enabled: Settings = serde_json::from_str(r#"{"show_cost_estimates":true}"#).unwrap();
+        assert!(enabled.show_cost_estimates);
+        assert_eq!(serde_json::to_value(enabled).unwrap()["show_cost_estimates"], true);
     }
     #[test]
     fn index_details_are_hidden_for_new_and_existing_settings() {
@@ -817,6 +916,7 @@ mod default_tests {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NoteSettings {
+    pub excerpt_folder: Option<String>,
     /// Folder that receives saved notes; `None` uses the default library folder.
     pub folder: Option<String>,
     /// Ask for a location on every save instead of reusing the remembered folder.

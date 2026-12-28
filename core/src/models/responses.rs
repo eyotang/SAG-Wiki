@@ -93,6 +93,7 @@ pub(super) async fn turn(
         key,
         &request_payload(payload),
         timeout,
+        config.headers.as_ref(),
         runtime,
         cancel,
     )
@@ -101,6 +102,8 @@ pub(super) async fn turn(
     let mut pending = vec![];
     let mut data = String::new();
     let mut text = String::new();
+    let mut reasoning = String::new();
+    let mut tool_started = false;
     loop {
         let chunk = tokio::select! { _ = cancel.cancelled() => return Err(cancelled()), next = chunks.next() => next };
         let Some(chunk) = chunk else {
@@ -135,10 +138,20 @@ pub(super) async fn turn(
                     text.push_str(delta);
                     emit(ChatDelta::Content(delta));
                 }
-                Some("response.reasoning_summary_text.delta") => {
+                Some("response.output_item.added") if event["item"]["type"] == "function_call" => {
+                    tool_started = true;
+                }
+                Some("response.function_call_arguments.delta") => tool_started = true,
+                Some("response.reasoning_summary_text.delta" | "response.reasoning_text.delta") => {
                     let delta = event["delta"]
                         .as_str()
                         .context("Responses 推理事件缺少 delta")?;
+                    if !require_complete && text.is_empty() && !tool_started {
+                        reasoning.push_str(delta);
+                        if delta.contains('\n') && repeated_thinking(&reasoning) {
+                            return Err(RepeatedThinking.into());
+                        }
+                    }
                     emit(ChatDelta::Reasoning(delta));
                 }
                 Some("response.completed") => {
@@ -167,6 +180,7 @@ pub(super) async fn turn(
                     );
                     return Ok(ChatTurn {
                         text,
+                        tool_reasoning: None,
                         tool_calls: calls,
                         response_output: output.clone(),
                         input_tokens: response["usage"]["input_tokens"]
@@ -185,7 +199,8 @@ pub(super) async fn turn(
                     };
                     return Err(anyhow::Error::new(RequestError {
                         status: 400,
-                        detail: redact(&detail.to_string(), key),
+                        requires_systemone: false,
+                        detail: redact(&detail.to_string(), key, config.headers.as_ref()),
                     })
                     .context("Responses 模型生成失败"));
                 }
@@ -195,7 +210,12 @@ pub(super) async fn turn(
                         if require_complete {
                             return Err(SummaryOutputLimit.into());
                         }
-                        bail!("模型服务因长度限制结束了输出（max_output_tokens），已保留当前内容；可重试或继续提问");
+                        let usage = &event["response"]["usage"];
+                        return Err(OutputLimit {
+                            input_tokens: usage["input_tokens"].as_u64().map(|n| n as usize),
+                            output_tokens: usage["output_tokens"].as_u64().map(|n| n as usize),
+                            message: RESPONSES_LENGTH_ERROR,
+                        }.into());
                     }
                     bail!("Responses 输出未完成，已保留当前内容：{}", details);
                 }
@@ -231,6 +251,11 @@ mod tests {
                 listener.local_addr().unwrap()
             ),
             model: "gpt-6-astra".into(),
+            headers: Some({
+                let mut headers = std::collections::BTreeMap::new();
+                headers.insert("x-opencode-session".to_string(), "sag-wiki".to_string());
+                headers
+            }),
             ..Default::default()
         };
         let handle = std::thread::spawn(move || {
@@ -246,6 +271,7 @@ mod tests {
                 if let Some(end)=bytes.windows(4).position(|w|w==b"\r\n\r\n") {
                     let header=String::from_utf8_lossy(&bytes[..end]);
                     assert!(header.starts_with("POST /v1/responses?route=test HTTP/1.1"));
+                    assert!(header.to_lowercase().contains("x-opencode-session: sag-wiki"), "{header}");
                     let length=header.lines().find_map(|line|line.to_lowercase().strip_prefix("content-length: ").and_then(|n|n.parse::<usize>().ok())).unwrap();
                     if bytes.len()>=end+4+length { break serde_json::from_slice(&bytes[end+4..end+4+length]).unwrap(); }
                 }
@@ -461,6 +487,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repeated_reasoning_stops_responses_only_before_text_or_tools() {
+        let repeated = event(json!({"type":"response.reasoning_summary_text.delta",
+            "delta":"I will write the response now.\n".repeat(5)}));
+        let answer = event(json!({"type":"response.output_text.delta","delta":"回答"}));
+        let call = json!({"type":"function_call","name":"lookup","call_id":"id","arguments":"{}"});
+        let started = event(json!({"type":"response.output_item.added","item":call}));
+        let (config, handle) = server(vec![
+            repeated.clone(),
+            answer + &repeated + &completed(json!([])),
+            started + &repeated + &completed(json!([call])),
+        ]);
+        let body = payload(&config, vec![], true).unwrap();
+        let client = Client::new();
+        let cancel = CancellationToken::new();
+        let run = || chat_turn(&client, &config, "test", &body, 5, &cancel, |_| {});
+        assert!(run().await.err().unwrap().is::<RepeatedThinking>());
+        assert_eq!(run().await.unwrap().text, "回答");
+        assert_eq!(run().await.unwrap().tool_calls[0]["id"], "id");
+        assert_eq!(handle.join().unwrap().len(), 3);
+    }
+    #[tokio::test]
     async fn failed_incomplete_and_truncated_streams_are_errors() {
         for (body, expected) in [
             (
@@ -499,6 +546,7 @@ mod tests {
             .err()
             .unwrap();
             assert!(format!("{error:#}").contains(expected), "{error:#}");
+            assert_eq!(error.is::<OutputLimit>(), expected == "max_output_tokens");
             assert!(!format!("{error:#}").contains("test-secret"));
             handle.join().unwrap();
         }

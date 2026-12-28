@@ -7,6 +7,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use futures_util::{stream, StreamExt, TryStreamExt};
 use reqwest::Client;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug)]
@@ -150,6 +151,9 @@ pub fn check_key_provider(previous: &ModelConfig, next: &ModelConfig, key: &str,
 }
 
 pub fn endpoint(config: &ModelConfig, jev: bool) -> String {
+    if jev && config.use_full_url {
+        return config.url.trim().to_owned();
+    }
     let Ok(mut url) = reqwest::Url::parse(config.url.trim()) else { return config.url.clone(); };
     let path = url.path().trim_end_matches('/');
     let complete = if jev { path.ends_with("/decisions") || path.ends_with("/systemone") }
@@ -179,7 +183,7 @@ pub(crate) async fn recognize_image(
             {"type":"text","text":prompt},{"type":"image_url","image_url":{"url":image_url,"detail":"high"}}
         ]})], false)?
     };
-    let response = request_with_runtime(client, &endpoint(config, false), key, &body, timeout, runtime, cancel).await?;
+    let response = request_with_runtime(client, &endpoint(config, false), key, &body, timeout, config.headers.as_ref(), runtime, cancel).await?;
     let value: Value = tokio::select! {
         _ = cancel.cancelled() => return Err(cancelled()),
         result = response.json() => result.context("图片解析响应格式不正确")?,
@@ -200,8 +204,69 @@ pub(crate) async fn recognize_image(
         Ok(choice["message"]["content"].as_str().context("模型未返回图片解析文本")?.into())
     }
 }
-fn redact(message: &str, key: &str) -> String {
-    if key.is_empty() { message.to_owned() } else { message.replace(key, "[已隐藏]") }
+fn redact(message: &str, key: &str, headers: Option<&BTreeMap<String, String>>) -> String {
+    let mut text = if key.is_empty() { message.to_owned() } else { message.replace(key, "[已隐藏]") };
+    if let Some(headers) = headers {
+        for (name, value) in headers {
+            let lower = name.to_ascii_lowercase();
+            let sensitive = ["authorization", "api-key", "token", "secret", "cookie", "session"]
+                .iter()
+                .any(|needle| lower.contains(needle));
+            if sensitive && value.len() >= 8 {
+                text = text.replace(value, "[已隐藏]");
+            }
+        }
+    }
+    text
+}
+
+/// Extra headers are user-supplied endpoint metadata; reject names and values
+/// that cannot be sent safely, and keep the route table out of their hands.
+pub(crate) fn validate_model_headers(headers: &BTreeMap<String, String>) -> Result<()> {
+    const RESERVED: [&str; 5] = [
+        "host", "content-length", "transfer-encoding", "connection", "content-type",
+    ];
+    anyhow::ensure!(headers.len() <= 32, "自定义请求头最多 32 项");
+    let mut seen = std::collections::BTreeSet::new();
+    let mut total = 0usize;
+    for (name, value) in headers {
+        anyhow::ensure!(is_header_name(name), "请求头名称无效：{name}");
+        let lower = name.to_ascii_lowercase();
+        anyhow::ensure!(seen.insert(lower.clone()), "请求头重复：{name}");
+        anyhow::ensure!(
+            lower != "authorization",
+            "鉴权请填写 API 密钥，不支持自定义 Authorization 请求头"
+        );
+        anyhow::ensure!(!RESERVED.contains(&lower.as_str()), "不支持自定义请求头：{name}");
+        anyhow::ensure!(
+            !value.bytes().any(|byte| (byte < 0x20 && byte != b'\t') || byte == 0x7f),
+            "请求头 {name} 的值不能包含控制字符"
+        );
+        total += name.len() + value.len();
+    }
+    anyhow::ensure!(total <= 8192, "自定义请求头总长度不能超过 8 KiB");
+    Ok(())
+}
+
+fn is_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|byte| {
+            matches!(byte,
+                b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.'
+                | b'^' | b'_' | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z')
+        })
+}
+
+fn with_custom_headers(
+    builder: reqwest::RequestBuilder,
+    headers: Option<&BTreeMap<String, String>>,
+) -> reqwest::RequestBuilder {
+    match headers {
+        Some(headers) => headers.iter().fold(builder, |builder, (name, value)| {
+            builder.header(name.as_str(), value.as_str())
+        }),
+        None => builder,
+    }
 }
 fn cancelled() -> anyhow::Error {
     anyhow!("已停止")
@@ -209,6 +274,7 @@ fn cancelled() -> anyhow::Error {
 #[derive(Debug)]
 struct RequestError {
     status: u16,
+    requires_systemone: bool,
     detail: String,
 }
 impl std::fmt::Display for RequestError {
@@ -252,13 +318,23 @@ async fn request(
     key: &str,
     payload: &Value,
     timeout: u64,
+    headers: Option<&BTreeMap<String, String>>,
     cancel: &CancellationToken,
 ) -> Result<reqwest::Response> {
-    request_with_runtime(client, url, key, payload, timeout, &Default::default(), cancel).await
+    request_with_runtime(client, url, key, payload, timeout, headers, &Default::default(), cancel).await
 }
 async fn request_with_runtime(
     client: &Client, url: &str, key: &str, payload: &Value, timeout: u64,
+    headers: Option<&BTreeMap<String, String>>,
     runtime: &RuntimeSettings, cancel: &CancellationToken,
+) -> Result<reqwest::Response> {
+    request_with_runtime_status(client, url, key, payload, timeout, headers, runtime, cancel, &|_| {}).await
+}
+async fn request_with_runtime_status(
+    client: &Client, url: &str, key: &str, payload: &Value, timeout: u64,
+    headers: Option<&BTreeMap<String, String>>,
+    runtime: &RuntimeSettings, cancel: &CancellationToken,
+    on_status: &(dyn Fn(String) + Send + Sync),
 ) -> Result<reqwest::Response> {
     let mut attempt = 0;
     let mut failures = 0;
@@ -268,6 +344,7 @@ async fn request_with_runtime(
         if remaining.is_zero() { bail!("模型请求超过总时间限制") }
         let request = client.post(url).timeout(std::time::Duration::from_secs(timeout).min(remaining)).json(payload);
         let request = if key.is_empty() { request } else { request.bearer_auth(key) };
+        let request = with_custom_headers(request, headers);
         let response = tokio::select! {_ = cancel.cancelled()=>return Err(cancelled()),result=request.send()=>result};
         match response {
             Ok(response) => {
@@ -288,16 +365,20 @@ async fn request_with_runtime(
                 } else {
                     String::from_utf8(body.to_vec()).context("模型错误响应不是有效的 UTF-8")?
                 };
-                let detail = redact(&text.chars().take(500).collect::<String>(), key);
+                let detail = redact(&text.chars().take(500).collect::<String>(), key, headers);
                 if !retry || failures >= runtime.retry_count {
                     return Err(RequestError {
                         status: status.as_u16(),
+                        // Validation errors can include the full input beyond the display limit.
+                        requires_systemone: payload.get("questions").is_some_and(Value::is_array)
+                            && decisions::requires_systemone(status.as_u16(), &text),
                         detail,
                     }
                     .into());
                 }
                 failures += 1;
                 eprintln!("模型 HTTP {status}，当前请求重试，不计成功次数");
+                on_status(format!("模型响应较慢，正在第 {failures} 次重试"));
             }
             Err(e) => {
                 if failures >= runtime.retry_count || !(e.is_timeout() || e.is_connect() || e.is_request()) {
@@ -305,6 +386,7 @@ async fn request_with_runtime(
                     return Err(anyhow!(e.without_url()).context("模型连接失败"));
                 }
                 failures += 1;
+                on_status(format!("模型响应较慢，正在第 {failures} 次重试"));
             }
         }
         let delay = runtime.retry_base_secs.saturating_mul(1u64 << attempt.min(10)).min(runtime.retry_max_secs);
@@ -406,24 +488,142 @@ pub async fn score(
 ) -> Result<Vec<Candidate>> {
     score_with_runtime(client, config, key, query, candidates, evidence, timeout, &Default::default(), cancel).await
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScoreProgress {
+    pub completed_batches: usize,
+    pub total_batches: usize,
+    pub heartbeat: bool,
+    pub detail: Option<String>,
+}
+
+pub const DEFAULT_SCORE_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(3);
+
 pub async fn score_with_runtime(
     client: &Client, config: &ModelConfig, key: &str, query: &str,
     candidates: Vec<Candidate>, evidence: &[Candidate], timeout: u64,
     runtime: &RuntimeSettings, cancel: &CancellationToken,
 ) -> Result<Vec<Candidate>> {
-    let key = if config.auth_mode == ModelAuthMode::None { "" } else { key };
-    let batches = jev_batches_with_runtime(query, candidates, evidence, &config.model, runtime)?;
-    let endpoint = decisions::Endpoint::new(config);
-    let result: Vec<Vec<Candidate>> = stream::iter(batches.into_iter().map(|(payload, items)| {
-        let endpoint = &endpoint;
-        async move { score_batch(client, endpoint, key, payload, items, timeout, runtime, cancel).await }
-    }))
-    .buffered(runtime.jev_concurrency)
-    .try_collect()
-    .await?;
-    Ok(result.into_iter().flatten().collect())
+    score_with_runtime_progress_with_interval(
+        client,
+        config,
+        key,
+        query,
+        candidates,
+        evidence,
+        timeout,
+        runtime,
+        cancel,
+        std::time::Duration::ZERO,
+        |_| {},
+    )
+    .await
 }
 
+pub async fn score_with_runtime_progress(
+    client: &Client, config: &ModelConfig, key: &str, query: &str,
+    candidates: Vec<Candidate>, evidence: &[Candidate], timeout: u64,
+    runtime: &RuntimeSettings, cancel: &CancellationToken,
+    on_progress: impl Fn(ScoreProgress) + Send + Sync,
+) -> Result<Vec<Candidate>> {
+    score_with_runtime_progress_with_interval(
+        client,
+        config,
+        key,
+        query,
+        candidates,
+        evidence,
+        timeout,
+        runtime,
+        cancel,
+        DEFAULT_SCORE_HEARTBEAT,
+        on_progress,
+    )
+    .await
+}
+
+pub(crate) async fn score_with_runtime_progress_with_interval(
+    client: &Client, config: &ModelConfig, key: &str, query: &str,
+    candidates: Vec<Candidate>, evidence: &[Candidate], timeout: u64,
+    runtime: &RuntimeSettings, cancel: &CancellationToken,
+    heartbeat_interval: std::time::Duration,
+    on_progress: impl Fn(ScoreProgress) + Send + Sync,
+) -> Result<Vec<Candidate>> {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    };
+    let key = if config.auth_mode == ModelAuthMode::None { "" } else { key };
+    let batches = jev_batches_with_runtime(query, candidates, evidence, &config.model, runtime)?;
+    let initial_batches = batches.len();
+    let endpoint = decisions::Endpoint::new(config);
+    let completed = AtomicUsize::new(0);
+    let total = AtomicUsize::new(initial_batches);
+    let latest_detail = Mutex::new(None::<String>);
+    if initial_batches > 0 {
+        on_progress(ScoreProgress {
+            completed_batches: 0,
+            total_batches: initial_batches,
+            heartbeat: false,
+            detail: None,
+        });
+    }
+    let scoring = async {
+        let result: Vec<Vec<Candidate>> = stream::iter(batches.into_iter().map(|(payload, items)| {
+            let endpoint = &endpoint;
+            let completed = &completed;
+            let total = &total;
+            let latest_detail = &latest_detail;
+            let on_progress = &on_progress;
+            async move {
+                score_batch(
+                    client,
+                    endpoint,
+                    key,
+                    payload,
+                    items,
+                    timeout,
+                    runtime,
+                    cancel,
+                    completed,
+                    total,
+                    latest_detail,
+                    on_progress,
+                )
+                .await
+            }
+        }))
+        .buffered(runtime.jev_concurrency)
+        .try_collect()
+        .await?;
+        Ok::<Vec<Candidate>, anyhow::Error>(result.into_iter().flatten().collect())
+    };
+    if heartbeat_interval.is_zero() || initial_batches == 0 {
+        return scoring.await;
+    }
+    tokio::pin!(scoring);
+    let mut ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + heartbeat_interval,
+        heartbeat_interval,
+    );
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut scoring => return result,
+            _ = ticker.tick() => {
+                let detail = latest_detail.lock().unwrap().clone();
+                on_progress(ScoreProgress {
+                    completed_batches: completed.load(Ordering::Relaxed),
+                    total_batches: total.load(Ordering::Relaxed),
+                    heartbeat: true,
+                    detail,
+                });
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn score_batch(
     client: &Client,
     endpoint: &decisions::Endpoint,
@@ -433,16 +633,42 @@ async fn score_batch(
     timeout: u64,
     runtime: &RuntimeSettings,
     cancel: &CancellationToken,
+    completed: &std::sync::atomic::AtomicUsize,
+    total: &std::sync::atomic::AtomicUsize,
+    latest_detail: &std::sync::Mutex<Option<String>>,
+    on_progress: &(dyn Fn(ScoreProgress) + Send + Sync),
 ) -> Result<Vec<Candidate>> {
+    use std::sync::atomic::Ordering;
     let mut pending = std::collections::VecDeque::from([(payload, items)]);
     let mut scored = vec![];
     while let Some((payload, mut items)) = pending.pop_front() {
-        let data = match endpoint.request(client, key, &payload, timeout, runtime, cancel).await {
+        let on_status = |message: String| {
+            *latest_detail.lock().unwrap() = Some(message.clone());
+            on_progress(ScoreProgress {
+                completed_batches: completed.load(Ordering::Relaxed),
+                total_batches: total.load(Ordering::Relaxed),
+                heartbeat: false,
+                detail: Some(message),
+            });
+        };
+        let data = match endpoint
+            .request_with_status(client, key, &payload, timeout, runtime, cancel, &on_status)
+            .await
+        {
             Ok(response) => response,
             Err(error) => {
                 if items.len() == 1 || !batch_limit_error(&error) {
                     return Err(error);
                 }
+                let next_total = total.fetch_add(1, Ordering::Relaxed) + 1;
+                let message = "候选超出单批上限，正在拆分批次重试".to_owned();
+                *latest_detail.lock().unwrap() = Some(message.clone());
+                on_progress(ScoreProgress {
+                    completed_batches: completed.load(Ordering::Relaxed),
+                    total_batches: next_total,
+                    heartbeat: false,
+                    detail: Some(message),
+                });
                 let right = items.split_off(items.len() / 2);
                 for group in [right, items] {
                     let mut smaller = payload.clone();
@@ -475,6 +701,14 @@ async fn score_batch(
                 .context("Jev 返回了无效分数")?;
         }
         scored.extend(items);
+        let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+        *latest_detail.lock().unwrap() = None;
+        on_progress(ScoreProgress {
+            completed_batches: done,
+            total_batches: total.load(Ordering::Relaxed),
+            heartbeat: false,
+            detail: None,
+        });
     }
     Ok(scored)
 }
@@ -499,6 +733,9 @@ fn message_estimate(message: &Value) -> usize {
     estimate(message)
 }
 pub(crate) fn input_budget(limit: usize, output: usize) -> Result<usize> {
+    if limit == 0 {
+        return Ok(usize::MAX);
+    }
     if output >= limit {
         bail!("输出预留必须小于总上下文上限")
     };
@@ -507,6 +744,7 @@ pub(crate) fn input_budget(limit: usize, output: usize) -> Result<usize> {
 }
 #[derive(serde::Deserialize)]
 struct ModelCapability {
+    context_window: Option<usize>,
     ids: Vec<String>,
     hosts: Vec<String>,
     default_parameters: serde_json::Map<String, Value>,
@@ -537,6 +775,21 @@ fn model_capability(config: &ModelConfig) -> Option<&'static ModelCapability> {
             && entry.hosts.iter().any(|known| known == host)
     })
 }
+/// Desktop chat can compact before sending a request. Other features keep their own budgets.
+pub(crate) fn chat_window(config: &ModelConfig, configured: usize, output: usize) -> (usize, usize) {
+    let limit = if configured != 0 { configured } else {
+        model_capability(config).and_then(|m| m.context_window).unwrap_or(0)
+    };
+    // Small windows must still leave space for the question, tools and summary.
+    let reserve = 16_384.min(limit / 4).max(output.min(limit / 2));
+    (limit, reserve)
+}
+
+pub(crate) fn deepseek_thinking(config: &ModelConfig) -> bool {
+    !responses::enabled(config)
+        && config.reasoning_effort != Some(crate::types::ReasoningEffort::None)
+        && config.model.to_ascii_lowercase().contains("deepseek")
+}
 pub(crate) fn payload(config: &ModelConfig, messages: Vec<Value>, stream: bool) -> Result<Value> {
     let mut p = json!({"model":config.model,"messages":messages,"stream":stream});
     if stream {
@@ -564,6 +817,10 @@ pub(crate) fn payload(config: &ModelConfig, messages: Vec<Value>, stream: bool) 
             .and_then(|entry| entry.levels.iter().find(|level| level.value == effort))
             .context("当前服务或模型未适配这个思考强度，请在问答设置中恢复默认")?;
         p.as_object_mut().unwrap().extend(level.parameters.clone());
+        if p["enable_thinking"] == true {
+            // Use the provider's sampling defaults for Qwen reasoning instead of greedy decoding.
+            p.as_object_mut().unwrap().remove("temperature");
+        }
     }
     Ok(p)
 }
@@ -576,7 +833,7 @@ pub(crate) fn summary_payload(config: &ModelConfig, messages: Vec<Value>, output
     let mut value = payload(&config, messages, true)?;
     // Only the catalogued Qwen/DeepSeek endpoints are known to support this parameter.
     // Unknown OpenAI-compatible endpoints keep their existing parameter contract.
-    if model_capability(&config).is_some() {
+    if output > 0 && model_capability(&config).is_some() {
         value["max_tokens"] = json!(output);
     }
     Ok(value)
@@ -588,6 +845,23 @@ impl std::fmt::Display for IncompleteSummary {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "上下文摘要响应未完整结束") }
 }
 impl std::error::Error for IncompleteSummary {}
+
+pub(crate) const CHAT_LENGTH_ERROR: &str = "模型服务因长度限制结束了输出，已保留当前内容；可重试或继续提问";
+pub(crate) const RESPONSES_LENGTH_ERROR: &str = "模型服务因长度限制结束了输出（max_output_tokens），已保留当前内容；可重试或继续提问";
+
+// Preserve usage on interrupted turns without putting the generated text in an error.
+#[derive(Debug)]
+pub(crate) struct OutputLimit {
+    pub input_tokens: Option<usize>,
+    pub output_tokens: Option<usize>,
+    message: &'static str,
+}
+impl std::fmt::Display for OutputLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message)
+    }
+}
+impl std::error::Error for OutputLimit {}
 
 #[derive(Debug)]
 struct SummaryOutputLimit;
@@ -794,6 +1068,7 @@ pub async fn answer_with_runtime(
 }
 pub struct ChatTurn {
     pub text: String,
+    pub tool_reasoning: Option<(&'static str, String)>,
     pub tool_calls: Vec<Value>,
     pub input_tokens: Option<usize>,
     pub output_tokens: Option<usize>,
@@ -802,6 +1077,35 @@ pub struct ChatTurn {
 pub enum ChatDelta<'a> {
     Content(&'a str),
     Reasoning(&'a str),
+}
+
+#[derive(Debug)]
+struct RepeatedThinking;
+impl std::fmt::Display for RepeatedThinking {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "模型持续重复思考，已停止生成，请重试")
+    }
+}
+impl std::error::Error for RepeatedThinking {}
+
+fn repeated_thinking(text: &str) -> bool {
+    // Only compare completed lines. Models can change one detail on every pass
+    // while repeating the same surrounding sentences five times in a row.
+    let Some((complete, _)) = text.rsplit_once('\n') else { return false };
+    let lines: Vec<_> = complete.lines().rev().map(str::trim)
+        .filter(|s| !s.is_empty()).take(20).collect();
+    (1..=4).any(|period| {
+        if lines.len() < period * 5 { return false; }
+        let mut matches = 0;
+        let mut longest = 0;
+        for i in 0..period {
+            if (1..5).all(|j| lines[i] == lines[i + j * period]) {
+                matches += 1;
+                longest = longest.max(lines[i].len());
+            }
+        }
+        longest >= 18 && (matches == period || (period >= 3 && matches == period - 1))
+    })
 }
 pub async fn chat_turn(
     client: &Client,
@@ -818,7 +1122,29 @@ pub async fn chat_turn_with_runtime(
     client: &Client, config: &ModelConfig, key: &str, payload: &Value, timeout: u64,
     runtime: &RuntimeSettings, cancel: &CancellationToken, mut emit: impl FnMut(ChatDelta<'_>),
 ) -> Result<ChatTurn> {
-    chat_turn_inner(client, config, key, payload, timeout, runtime, cancel, &mut emit, false).await
+    let result = chat_turn_inner(client, config, key, payload, timeout, runtime, cancel, &mut emit, false).await;
+    if result.as_ref().is_err_and(|e| e.is::<RepeatedThinking>()) {
+        if let Some(retry) = without_thinking(config, payload) {
+            return chat_turn_inner(client, config, key, &retry, timeout, runtime, cancel, emit, false).await;
+        }
+    }
+    result
+}
+fn without_thinking(config: &ModelConfig, payload: &Value) -> Option<Value> {
+    // Only retry when the endpoint has a known way to disable thinking.
+    if responses::enabled(config) { return None; }
+    if payload["enable_thinking"] == true {
+        let mut retry = payload.clone();
+        retry["enable_thinking"] = json!(false);
+        retry.as_object_mut().unwrap().remove("thinking_budget");
+        return Some(retry);
+    }
+    let off = model_capability(config)?.levels.iter()
+        .find(|level| level.value == crate::types::ReasoningEffort::None)?;
+    if off.parameters.iter().all(|(key, value)| payload[key] == *value) { return None; }
+    let mut retry = payload.clone();
+    retry.as_object_mut().unwrap().extend(off.parameters.clone());
+    Some(retry)
 }
 async fn chat_turn_inner(
     client: &Client, config: &ModelConfig, key: &str, payload: &Value, timeout: u64,
@@ -834,6 +1160,7 @@ async fn chat_turn_inner(
         key,
         payload,
         timeout,
+        config.headers.as_ref(),
         runtime,
         cancel,
     )
@@ -841,6 +1168,9 @@ async fn chat_turn_inner(
     let mut chunks = response.bytes_stream();
     let mut pending = Vec::<u8>::new();
     let mut full = String::new();
+    let replay = deepseek_thinking(config);
+    let mut reasoning = String::new();
+    let mut replay_field = None;
     let mut input_tokens = None;
     let mut output_tokens = None;
     let mut limited = false;
@@ -860,13 +1190,14 @@ async fn chat_turn_inner(
             if data == "[DONE]" {
                 if limited {
                     if require_complete { return Err(SummaryOutputLimit.into()); }
-                    bail!("模型服务因长度限制结束了输出，已保留当前内容；可重试或继续提问")
+                    return Err(OutputLimit { input_tokens, output_tokens, message: CHAT_LENGTH_ERROR }.into());
                 }
                 if full.is_empty() && calls.is_empty() {
                     bail!("模型没有返回回答内容")
                 }
                 return Ok(ChatTurn {
                     tool_calls: calls.into_values().collect(),
+                    tool_reasoning: replay_field.map(|field| (field, reasoning)),
                     text: full,
                     input_tokens,
                     output_tokens,
@@ -888,7 +1219,7 @@ async fn chat_turn_inner(
                 limited = true;
             }
             if let Some(message) = value.get("error") {
-                return Err(anyhow::Error::new(RequestError { status: 400, detail: message.to_string() }).context("模型生成失败"))
+                return Err(anyhow::Error::new(RequestError { status: 400, requires_systemone: false, detail: message.to_string() }).context("模型生成失败"))
             }
             if let Some(fragments) = value["choices"][0]["delta"]["tool_calls"].as_array() {
                 for fragment in fragments {
@@ -908,13 +1239,27 @@ async fn chat_turn_inner(
                     }
                 }
             }
-            if let Some(delta) = value["choices"][0]["delta"]["reasoning_content"]
+            let delta = &value["choices"][0]["delta"];
+            let fragment = ["reasoning_content", "reasoning_text", "reasoning"].into_iter()
+                .find_map(|field| delta[field].as_str().filter(|s| !s.is_empty()).map(|s| (field, s)));
+            if let Some((field, text)) = fragment {
+                let watch = !require_complete && full.is_empty() && calls.is_empty()
+                    && delta["content"].as_str().is_none_or(str::is_empty);
+                if replay && reasoning.is_empty() { replay_field = Some(field); }
+                if watch || replay {
+                    reasoning.push_str(text);
+                    if watch && text.contains('\n') && repeated_thinking(&reasoning) {
+                        return Err(RepeatedThinking.into());
+                    }
+                }
+                emit(ChatDelta::Reasoning(text));
+            } else if replay && replay_field.is_none() {
+                replay_field = ["reasoning_content", "reasoning_text"].into_iter().find(|field| delta[*field].is_string());
+            }
+            if let Some(delta) = value["choices"][0]["delta"]["content"]
                 .as_str()
                 .filter(|text| !text.is_empty())
             {
-                emit(ChatDelta::Reasoning(delta));
-            }
-            if let Some(delta) = value["choices"][0]["delta"]["content"].as_str() {
                 full.push_str(delta);
                 emit(ChatDelta::Content(delta));
             }
@@ -926,10 +1271,11 @@ async fn chat_turn_inner(
     };
     if limited {
         if require_complete { return Err(SummaryOutputLimit.into()); }
-        bail!("模型服务因长度限制结束了输出，已保留当前内容；可重试或继续提问")
+        return Err(OutputLimit { input_tokens, output_tokens, message: CHAT_LENGTH_ERROR }.into());
     }
     Ok(ChatTurn {
         tool_calls: calls.into_values().collect(),
+        tool_reasoning: replay_field.map(|field| (field, reasoning)),
         text: full,
         input_tokens,
         output_tokens,
@@ -938,11 +1284,14 @@ async fn chat_turn_inner(
 }
 pub(crate) async fn list_answer_models(
     client: &Client,
-    base: &str,
+    config: &ModelConfig,
     key: &str,
     timeout: u64,
 ) -> Result<Vec<String>> {
-    let mut url = reqwest::Url::parse(base.trim()).context("问答模型接口地址无效")?;
+    if let Some(headers) = &config.headers {
+        validate_model_headers(headers)?;
+    }
+    let mut url = reqwest::Url::parse(config.url.trim()).context("问答模型接口地址无效")?;
     anyhow::ensure!(matches!(url.scheme(), "http" | "https") && url.host().is_some(), "问答模型接口地址无效");
     let path = url.path().trim_end_matches('/');
     let base = path.strip_suffix("/chat/completions")
@@ -950,11 +1299,14 @@ pub(crate) async fn list_answer_models(
         .or_else(|| path.strip_suffix("/models"))
         .unwrap_or(path);
     url.set_path(&format!("{base}/models"));
-    let response = client.get(url)
-        .bearer_auth(key.trim())
-        .timeout(std::time::Duration::from_secs(timeout))
-        .send().await.map_err(|error| error.without_url())
-        .context("无法获取模型列表")?;
+    let response = with_custom_headers(
+        client.get(url)
+            .bearer_auth(key.trim())
+            .timeout(std::time::Duration::from_secs(timeout)),
+        config.headers.as_ref(),
+    )
+    .send().await.map_err(|error| error.without_url())
+    .context("无法获取模型列表")?;
     anyhow::ensure!(response.status().is_success(), "获取模型列表失败（HTTP {}）", response.status().as_u16());
     #[derive(serde::Deserialize)]
     struct Catalog { data: Vec<CatalogModel> }
@@ -975,6 +1327,9 @@ pub async fn test_connection(
     key: &str,
     timeout: u64,
 ) -> Result<String> {
+    if let Some(headers) = &config.headers {
+        validate_model_headers(headers)?;
+    }
     if kind != "jev" && responses::enabled(config) {
         let payload = payload(config, vec![json!({"role":"user","content":"Reply with OK."})], true)?;
         let turn = chat_turn(client, config, key, &payload, timeout, &CancellationToken::new(), |_| {}).await?;
@@ -1000,6 +1355,7 @@ pub async fn test_connection(
         key,
         &payload,
         timeout,
+        config.headers.as_ref(),
         &cancel,
     )
     .await?
@@ -1083,6 +1439,23 @@ mod tests {
         ]})];
         let estimated = message_tokens(&messages);
         assert!(estimated < 5_000, "image tokens should be bounded, got {estimated}");
+    }
+
+    #[test]
+    fn zero_budget_keeps_all_sources_and_omits_generation_limits() {
+        let docs = vec![candidate(1, "资料".repeat(100_000)), candidate(2, "结尾".into())];
+        let config = ModelConfig::default();
+        for plan in [
+            prepare_answer(&config, "总结", &docs, &[], 0, 0).unwrap(),
+            prepare_search_summary(&config, "总结", &docs, 0, 0).unwrap(),
+        ] {
+            assert_eq!(plan.context.limit, 0);
+            assert_eq!(plan.evidence.len(), docs.len());
+            assert_eq!(plan.evidence[0].content, docs[0].content);
+        }
+        assert_eq!(input_budget(0, 2048).unwrap(), usize::MAX);
+        assert!(summary_payload(&config, vec![], 0).unwrap().get("max_tokens").is_none());
+        assert_eq!(summary_payload(&config, vec![], 512).unwrap()["max_tokens"], 512);
     }
 
     #[test]
@@ -1271,6 +1644,7 @@ mod tests {
         for (input, expected) in [
             ("http://localhost:8000/v1", "http://localhost:8000/v1/systemone"),
             ("http://localhost:8000/v1/", "http://localhost:8000/v1/systemone"),
+            ("http://localhost:8000/v1/piccolo", "http://localhost:8000/v1/piccolo/systemone"),
             ("http://localhost:8000/v1/systemone", "http://localhost:8000/v1/systemone"),
             ("http://localhost:8000/v1/systemone/", "http://localhost:8000/v1/systemone"),
             ("http://localhost:8000/decisions/?route=local", "http://localhost:8000/decisions?route=local"),
@@ -1429,6 +1803,31 @@ mod tests {
         }
     }
     #[test]
+    fn retry_only_disables_supported_thinking() {
+        let mut config = ModelConfig {
+            url: "https://api.deepseek.com/v1".into(),
+            model: "deepseek-v4-pro".into(),
+            reasoning_effort: Some(crate::types::ReasoningEffort::High),
+            ..Default::default()
+        };
+        let original = payload(&config, vec![json!({"role":"user","content":"问题"})], true).unwrap();
+        let retry = without_thinking(&config, &original).unwrap();
+        assert_eq!(original["reasoning_effort"], "high");
+        assert_eq!(retry["reasoning_effort"], "none");
+        assert_eq!(retry["messages"], original["messages"]);
+        assert!(retry.get("enable_thinking").is_none());
+        assert!(without_thinking(&config, &retry).is_none());
+        config.url = "https://unregistered.example/v1".into();
+        assert!(without_thinking(&config, &original).is_none());
+    }
+    #[test]
+    fn repeated_thinking_ignores_short_labels_and_distinct_steps() {
+        assert!(!repeated_thinking(&"Okay.\n".repeat(20)));
+        let steps = (0..20).map(|i| format!("Review the next source.\nFinding {i}\n")).collect::<String>();
+        assert!(!repeated_thinking(&steps));
+        assert!(repeated_thinking(&"我将开始整理最终答案。\n".repeat(5)));
+    }
+    #[test]
     fn qwen_uses_the_reference_qa_sampling_setting() {
         let payload = payload(&ModelConfig::default(), vec![], true).unwrap();
         assert_eq!(payload["temperature"], 0);
@@ -1442,6 +1841,7 @@ mod tests {
         let qwen = payload(&config, vec![], true).unwrap();
         assert_eq!(qwen["enable_thinking"], true);
         assert_eq!(qwen["thinking_budget"], 32768);
+        assert!(qwen.get("temperature").is_none());
         assert!(qwen.get("reasoning_effort").is_none());
         assert!(qwen.get("max_tokens").is_none());
         config.model = "deepseek-flash".into();
@@ -1491,7 +1891,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod transport_tests {
+pub(crate) mod transport_tests {
     use super::*;
     use std::{
         io::{Read, Write},
@@ -1500,7 +1900,7 @@ mod transport_tests {
     fn server(response: String) -> String {
         servers(vec![response])
     }
-    fn servers(responses: Vec<String>) -> String {
+    pub(crate) fn servers(responses: Vec<String>) -> String {
         byte_servers(responses.into_iter().map(String::into_bytes).collect())
     }
     fn byte_servers(responses: Vec<Vec<u8>>) -> String {
@@ -1540,8 +1940,37 @@ mod transport_tests {
         });
         format!("http://{address}")
     }
-    fn http(kind: &str, body: &str) -> String {
+    pub(crate) fn http(kind: &str, body: &str) -> String {
         format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len())
+    }
+    #[tokio::test]
+    async fn custom_decisions_connection_accepts_luna_probability_without_auth() {
+        let body = r#"{"answers":[{"name":"test","type":"predicate","probability":1.0}]}"#;
+        let base = server(http("application/json", body));
+        let config = ModelConfig {
+            url: format!("{base}/v1/decisions"),
+            model: "gpt-6-luna".into(),
+            auth_mode: ModelAuthMode::None,
+            ..Default::default()
+        };
+        test_connection(&Client::new(), "jev", &config, "", 5).await.unwrap();
+    }
+    #[tokio::test]
+    async fn custom_decisions_preserves_unrelated_errors_and_stops_after_one_fallback() {
+        let rejected = |body: &str| http("application/json", body).replacen("200 OK", "400 Bad Request", 1);
+        let missing = rejected(r#"{"error":{"message":"state is required"}}"#);
+        for (responses, expected) in [
+            (vec![rejected("input is too long")], "input is too long"),
+            (vec![missing.clone(), missing], "state is required"),
+        ] {
+            let config = ModelConfig {
+                url: format!("{}/v1/decisions", servers(responses)),
+                auth_mode: ModelAuthMode::None,
+                ..Default::default()
+            };
+            let error = test_connection(&Client::new(), "jev", &config, "", 5).await.unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
     }
     #[tokio::test]
     async fn answer_connection_omits_provider_specific_token_limits() {
@@ -1594,6 +2023,93 @@ mod transport_tests {
         assert!(sent.get("max_completion_tokens").is_none());
     }
     #[tokio::test]
+    async fn custom_headers_reach_chat_and_model_list_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recorder = captured.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                let mut bytes = Vec::new();
+                let mut part = [0u8; 4096];
+                let header = loop {
+                    let count = socket.read(&mut part).unwrap();
+                    assert!(count > 0);
+                    bytes.extend_from_slice(&part[..count]);
+                    if let Some(end) = bytes.windows(4).position(|p| p == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&bytes[..end]).into_owned();
+                        let length = headers.lines().find_map(|line| {
+                            line.to_ascii_lowercase().strip_prefix("content-length: ")
+                                .and_then(|n| n.parse::<usize>().ok())
+                        }).unwrap_or(0);
+                        if bytes.len() >= end + 4 + length { break headers; }
+                    }
+                };
+                recorder.lock().unwrap().push(header.clone());
+                let response = if header.starts_with("POST ") {
+                    http("text/event-stream", "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\ndata: [DONE]\n\n")
+                } else {
+                    http("application/json", r#"{"data":[{"id":"test-model"}]}"#)
+                };
+                socket.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        let mut headers = BTreeMap::new();
+        headers.insert("x-opencode-session".into(), "sag-wiki".into());
+        let config = ModelConfig {
+            url: format!("http://{address}/v1"),
+            model: "test-model".into(),
+            headers: Some(headers),
+            ..Default::default()
+        };
+        let client = Client::builder().no_proxy().build().unwrap();
+        let turn = chat_turn(
+            &client,
+            &config,
+            "test-key",
+            &json!({"model":"test-model","messages":[]}),
+            5,
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(turn.text, "OK");
+        let models = list_answer_models(&client, &config, "test-key", 5).await.unwrap();
+        assert_eq!(models, vec!["test-model".to_string()]);
+        server.join().unwrap();
+        let captured = captured.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        for header in captured.iter() {
+            let lower = header.to_ascii_lowercase();
+            assert!(lower.contains("x-opencode-session: sag-wiki"), "{header}");
+            assert!(lower.contains("authorization: bearer test-key"), "{header}");
+        }
+    }
+    #[test]
+    fn custom_header_validation_rejects_unsafe_names() {
+        let mut headers = BTreeMap::new();
+        headers.insert("x-opencode-session".into(), "sag-wiki".into());
+        assert!(validate_model_headers(&headers).is_ok());
+        headers.insert("Authorization".into(), "Bearer x".into());
+        assert!(validate_model_headers(&headers).is_err());
+        headers.remove("Authorization");
+        headers.insert("Host".into(), "example.com".into());
+        assert!(validate_model_headers(&headers).is_err());
+        headers.remove("Host");
+        headers.insert("x-test".into(), "a\nb".into());
+        assert!(validate_model_headers(&headers).is_err());
+    }
+    #[test]
+    fn custom_header_validation_rejects_case_insensitive_duplicates() {
+        let mut headers = BTreeMap::new();
+        headers.insert("X-Title".into(), "one".into());
+        headers.insert("x-title".into(), "two".into());
+        assert!(validate_model_headers(&headers).is_err());
+    }
+    #[tokio::test]
     async fn compressed_provider_errors_keep_the_original_reason() {
         let body: Vec<u8> = vec![
             31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 171, 86, 74, 45, 42, 202, 47, 82, 178, 170, 134, 48,
@@ -1609,6 +2125,7 @@ mod transport_tests {
             "test",
             &json!({}),
             5,
+            None,
             &CancellationToken::new(),
         )
         .await
@@ -1635,6 +2152,7 @@ mod transport_tests {
             "test",
             &json!({}),
             5,
+            None,
             &CancellationToken::new(),
         )
         .await
@@ -1807,7 +2325,7 @@ mod transport_tests {
         let url = server("HTTP/1.1 499 Client Closed Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned());
         let mut runtime = RuntimeSettings::default();
         runtime.retry_count = 0;
-        let result = request_with_runtime(&Client::new(), &url, "test-only", &json!({}), 5, &runtime, &CancellationToken::new()).await;
+        let result = request_with_runtime(&Client::new(), &url, "test-only", &json!({}), 5, None, &runtime, &CancellationToken::new()).await;
         assert!(result.unwrap_err().to_string().contains("499"));
     }
     #[tokio::test]
@@ -1817,7 +2335,7 @@ mod transport_tests {
         runtime.retry_base_secs = 30;
         runtime.retry_total_secs = 1;
         let started = std::time::Instant::now();
-        let result = request_with_runtime(&Client::new(), &url, "test-only", &json!({}), 5, &runtime, &CancellationToken::new()).await;
+        let result = request_with_runtime(&Client::new(), &url, "test-only", &json!({}), 5, None, &runtime, &CancellationToken::new()).await;
         assert!(result.unwrap_err().to_string().contains("总时间限制"));
         assert!(started.elapsed() < std::time::Duration::from_secs(3));
     }
@@ -1842,6 +2360,7 @@ mod transport_tests {
             "test-only",
             &json!({}),
             2,
+            None,
             &CancellationToken::new(),
         )
         .await;
@@ -1857,9 +2376,105 @@ mod transport_tests {
             "test-only",
             &json!({}),
             2,
+            None,
             &cancel,
         )
         .await;
         assert_eq!(result.unwrap_err().to_string(), "已停止");
+    }
+    #[tokio::test]
+    async fn score_progress_emits_heartbeats_and_batch_completion() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+            let reply = http(
+                "application/json",
+                r#"{"answers":{"candidate_1":{"type":"noul","noul":0.8}}}"#,
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let config = ModelConfig {
+            url: format!("http://{addr}/v1"),
+            ..Default::default()
+        };
+        let events = std::sync::Mutex::new(Vec::<ScoreProgress>::new());
+        let scored = score_with_runtime_progress_with_interval(
+            &Client::new(),
+            &config,
+            "test-only",
+            "query",
+            vec![super::tests::candidate(1, "evidence".into())],
+            &[],
+            5,
+            &RuntimeSettings::default(),
+            &CancellationToken::new(),
+            std::time::Duration::from_millis(25),
+            |update| events.lock().unwrap().push(update),
+        )
+        .await
+        .unwrap();
+        server_task.await.unwrap();
+        assert_eq!(scored.len(), 1);
+        assert_eq!(scored[0].score, 0.8);
+        let events = events.into_inner().unwrap();
+        assert_eq!(
+            events.first(),
+            Some(&ScoreProgress {
+                completed_batches: 0,
+                total_batches: 1,
+                heartbeat: false,
+                detail: None,
+            })
+        );
+        assert!(events.iter().any(|event| event.heartbeat && event.completed_batches == 0 && event.total_batches == 1));
+        assert_eq!(
+            events.last(),
+            Some(&ScoreProgress {
+                completed_batches: 1,
+                total_batches: 1,
+                heartbeat: false,
+                detail: None,
+            })
+        );
+    }
+    #[tokio::test]
+    async fn score_progress_reports_retry_status() {
+        let rejected = "HTTP/1.1 499 Client Closed Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned();
+        let config = ModelConfig {
+            url: servers(vec![
+                rejected,
+                http("application/json", r#"{"answers":{"candidate_1":{"type":"noul","noul":0.7}}}"#),
+            ]),
+            ..Default::default()
+        };
+        let mut runtime = RuntimeSettings::default();
+        runtime.retry_base_secs = 0;
+        let events = std::sync::Mutex::new(Vec::<ScoreProgress>::new());
+        let scored = score_with_runtime_progress_with_interval(
+            &Client::new(),
+            &config,
+            "test-only",
+            "query",
+            vec![super::tests::candidate(1, "evidence".into())],
+            &[],
+            5,
+            &runtime,
+            &CancellationToken::new(),
+            std::time::Duration::ZERO,
+            |update| events.lock().unwrap().push(update),
+        )
+        .await
+        .unwrap();
+        assert_eq!(scored[0].score, 0.7);
+        let events = events.into_inner().unwrap();
+        assert!(events.iter().any(|event| {
+            event.detail.as_deref() == Some("模型响应较慢，正在第 1 次重试")
+        }));
+        assert_eq!(events.last().map(|event| event.completed_batches), Some(1));
     }
 }

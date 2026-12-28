@@ -22,6 +22,8 @@ pub enum IndexRequest {
     Scan { root: String, verify: bool },
     Paths { root: String, paths: Vec<PathBuf> },
     RetryFailed { root: String, paths: Vec<PathBuf> },
+    /// Explicit reindex of selected files; survives coalescing like a retry.
+    Reindex { root: String, paths: Vec<PathBuf> },
 }
 
 pub fn queue_scan(store: &Store, scan: &mpsc::Sender<IndexRequest>, root: String) -> Result<()> {
@@ -98,6 +100,7 @@ pub fn coalesce(requests: impl IntoIterator<Item = IndexRequest>) -> Vec<IndexRe
     let mut watch_limits = BTreeSet::new();
     let mut resets = BTreeSet::new();
     let mut retries = BTreeMap::<String, BTreeSet<PathBuf>>::new();
+    let mut reindexes = BTreeMap::<String, BTreeSet<PathBuf>>::new();
     let mut enhancements = BTreeSet::new();
     for request in requests {
         match request {
@@ -106,6 +109,7 @@ pub fn coalesce(requests: impl IntoIterator<Item = IndexRequest>) -> Vec<IndexRe
             IndexRequest::Enhance { root } => { enhancements.insert(root); },
             IndexRequest::ResetWatch { root } => { resets.insert(root); },
             IndexRequest::RetryFailed { root, paths } => { retries.entry(root).or_default().extend(paths); },
+            IndexRequest::Reindex { root, paths } => { reindexes.entry(root).or_default().extend(paths); },
             IndexRequest::Scan { root, verify } => {
                 let state = roots.entry(root).or_default();
                 state.0 = Some(state.0.unwrap_or(false) || verify);
@@ -142,6 +146,7 @@ pub fn coalesce(requests: impl IntoIterator<Item = IndexRequest>) -> Vec<IndexRe
     if sync_watches { batch.insert(0, IndexRequest::SyncWatches); }
     // Explicit recovery must survive coalescing with watcher events or scans.
     batch.extend(retries.into_iter().map(|(root, paths)| IndexRequest::RetryFailed { root, paths: paths.into_iter().collect() }));
+    batch.extend(reindexes.into_iter().map(|(root, paths)| IndexRequest::Reindex { root, paths: paths.into_iter().collect() }));
     batch.extend(enhancements.into_iter().map(|root| IndexRequest::Enhance { root }));
     batch
 }
@@ -183,7 +188,7 @@ pub fn apply_request(
 ) -> Result<usize> {
     let root = match &request {
         IndexRequest::SyncWatches | IndexRequest::ResetWatch { .. } => return Ok(0),
-        IndexRequest::WatchLimit { root } | IndexRequest::Scan { root, .. } | IndexRequest::Paths { root, .. } | IndexRequest::RetryFailed { root, .. } | IndexRequest::Enhance { root } => root,
+        IndexRequest::WatchLimit { root } | IndexRequest::Scan { root, .. } | IndexRequest::Paths { root, .. } | IndexRequest::RetryFailed { root, .. } | IndexRequest::Reindex { root, .. } | IndexRequest::Enhance { root } => root,
     };
     if !store
         .roots()?
@@ -207,6 +212,7 @@ pub fn apply_request(
         IndexRequest::Enhance { root } => store.enhance(&root, progress),
         IndexRequest::Paths { root, paths } => store.update_paths(&root, &paths, progress),
         IndexRequest::RetryFailed { root, paths } => store.retry_failed_indexes(&root, &paths, progress),
+        IndexRequest::Reindex { root, paths } => store.reindex_files(&root, &paths, progress),
     }
 }
 
@@ -226,6 +232,7 @@ pub(crate) fn apply_foreground_request(store: &Store, request: IndexRequest, pro
         }
         IndexRequest::Paths { root, paths } => store.update_paths_basic(&root,&paths,progress),
         IndexRequest::RetryFailed { root, paths } => store.retry_failed_indexes_basic(&root, &paths, progress),
+        IndexRequest::Reindex { root, paths } => store.reindex_files_basic(&root, &paths, progress),
         other => apply_request(store, other, progress),
     }
 }
@@ -465,6 +472,21 @@ mod tests {
         apply_request(&store, rx.recv().unwrap(), |_| {}).unwrap();
         assert_eq!(store.roots().unwrap()[0].status, "ready");
         assert_eq!(store.files().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn explicit_reindex_requests_survive_coalescing_with_scans_and_events() {
+        let root = "/library".to_string();
+        let file = PathBuf::from("/library/report.pdf");
+        let batch = coalesce([
+            IndexRequest::Scan { root: root.clone(), verify: false },
+            IndexRequest::Paths { root: root.clone(), paths: vec![file.clone()] },
+            IndexRequest::Reindex { root: root.clone(), paths: vec![file.clone()] },
+        ]);
+        assert!(
+            batch.iter().any(|request| matches!(request, IndexRequest::Reindex { paths, .. } if paths == &[file.clone()])),
+            "a reindex must not be swallowed by a scan or a watcher event: {batch:?}"
+        );
     }
 
     fn apply(store: &Store, event: Event) -> Result<()> {
@@ -779,78 +801,56 @@ mod tests {
         let mut watcher = RootWatcher::new(watcher);
         watcher.prepare(&store, &root_text, || {}).unwrap();
         watcher.prepare(&store, &root_text, || panic!("repeat scan must reuse watcher")).unwrap();
-        let sync = || {
-            let mut requests = vec![];
-            let first: notify::Result<Event> = rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("no filesystem notification");
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let mut next = Some(first);
-            while let Some(event) = next {
-                let event = event.unwrap();
-                eprintln!("native event: {event:?}");
-                requests.extend(event_requests(
-                    &event,
-                    &store.roots().unwrap(),
-                    &store.settings().unwrap(),
-                ));
-                assert!(
-                    Instant::now() < deadline,
-                    "filesystem events did not settle"
-                );
-                next = match rx.recv_timeout(Duration::from_millis(400)) {
-                    Ok(event) => Some(event),
-                    Err(mpsc::RecvTimeoutError::Timeout) => None,
-                    Err(error) => panic!("watcher disconnected: {error}"),
-                };
-            }
-            assert!(!requests.is_empty(), "no applicable change paths");
-            for request in coalesce(requests) {
-                assert!(matches!(request, IndexRequest::Paths { .. }));
-                apply_request(&store, request, |_| {}).unwrap();
+        // A move can arrive in separate batches. Wait for the indexed paths,
+        // not a quiet interval after the first notification.
+        let sync = |token: &str, expected: Option<&std::path::Path>| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let roots = store.roots().unwrap();
+            loop {
+                let remaining = deadline.checked_duration_since(Instant::now())
+                    .expect("index did not converge before the deadline");
+                let first = rx.recv_timeout(remaining).unwrap_or_else(|err| {
+                    panic!("waiting for {token} at {expected:?}: {err}")
+                });
+                let events = std::iter::once(first).chain(rx.try_iter());
+                let requests = events.flat_map(|event: notify::Result<Event>| {
+                    let event = event.unwrap();
+                    eprintln!("native event: {event:?}");
+                    event_requests(&event, &roots, &settings)
+                });
+                for request in coalesce(requests) {
+                    assert!(matches!(request, IndexRequest::Paths { .. }));
+                    apply_request(&store, request, |_| {}).unwrap();
+                }
+                let hits = store.search_files(token, &[], 10).unwrap();
+                if hits.iter().map(|hit| std::path::Path::new(&hit.path)).eq(expected) {
+                    return;
+                }
             }
         };
         let file = root.join("new.md");
         fs::write(&file, "nativetoken").unwrap();
-        sync();
-        assert_eq!(store.search_files("nativetoken", &[], 10).unwrap().len(), 1);
+        sync("nativetoken", Some(&file));
         fs::write(&file, "modifiedtoken").unwrap();
-        sync();
+        sync("modifiedtoken", Some(&file));
         assert!(store
             .search_files("nativetoken", &[], 10)
             .unwrap()
             .is_empty());
-        assert_eq!(
-            store.search_files("modifiedtoken", &[], 10).unwrap().len(),
-            1
-        );
         let replacement = root.join(".save-temp");
         fs::write(&replacement, "atomictoken").unwrap();
         fs::rename(&replacement, &file).unwrap();
-        sync();
-        assert_eq!(store.search_files("atomictoken", &[], 10).unwrap().len(), 1);
+        sync("atomictoken", Some(&file));
         let folder = root.join("nested");
         fs::create_dir(&folder).unwrap();
         let renamed = folder.join("renamed.rs");
         fs::rename(&file, &renamed).unwrap();
-        sync();
-        assert_eq!(
-            store.search_files("atomictoken", &[], 10).unwrap()[0].path,
-            renamed.to_str().unwrap()
-        );
+        sync("atomictoken", Some(&renamed));
         let moved = root.join("moved");
         fs::rename(&folder, &moved).unwrap();
-        sync();
-        assert_eq!(
-            store.search_files("atomictoken", &[], 10).unwrap()[0].path,
-            moved.join("renamed.rs").to_str().unwrap()
-        );
+        sync("atomictoken", Some(&moved.join("renamed.rs")));
         fs::remove_dir_all(moved).unwrap();
-        sync();
-        assert!(store
-            .search_files("atomictoken", &[], 10)
-            .unwrap()
-            .is_empty());
+        sync("atomictoken", None);
         assert_eq!(store.files().unwrap().len(), 1);
         assert_eq!(fs::read(unrelated).unwrap(), [0xff, 0xfe]);
         // Native backends may discard a deleted root without notifying the application.
@@ -858,10 +858,9 @@ mod tests {
         fs::create_dir(&root).unwrap();
         watcher.reset(&root_text).unwrap();
         watcher.prepare(&store, &root_text, || {}).unwrap();
-        fs::write(root.join("restored.md"), "restoredwatchtoken").unwrap();
-        sync();
-        assert_eq!(store.search_files("restoredwatchtoken", &[], 10).unwrap().len(), 1);
-
+        let restored = root.join("restored.md");
+        fs::write(&restored, "restoredwatchtoken").unwrap();
+        sync("restoredwatchtoken", Some(&restored));
     }
 }
 

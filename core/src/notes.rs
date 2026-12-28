@@ -42,8 +42,8 @@ pub fn is_note(body: &str) -> bool {
 
 static LABELS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[(\d+(?:[ ,，]+\d+)*)\]").unwrap());
-static CODE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)```.*?(?:```|$)|`[^`\n]*`").unwrap());
+pub(crate) static CODE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)```.*?(?:```|$)|~~~.*?(?:~~~|$)|`[^`\n]*`").unwrap());
 static NUMBERS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d+").unwrap());
 
 /// Indices of the evidence the prose cites, in order of first use.
@@ -70,9 +70,45 @@ pub fn cited_evidence(answer: &str, evidence_len: usize) -> Vec<usize> {
     order
 }
 
+/// A source document is not an image attachment. Match the actual source paths,
+/// including file URLs with spaces that a Markdown parser treats as plain text.
+pub(crate) fn filter_source_images(answer: &str, evidence: &[Candidate]) -> String {
+    static IMAGE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"!\[[^\]\n]*\]\(([^\n)]+)\)").unwrap());
+    if !answer.contains("![") {
+        return answer.to_owned();
+    }
+    let mut code = CODE.find_iter(answer).peekable();
+    IMAGE.replace_all(answer, |m: &regex::Captures<'_>| {
+        let image = m.get(0).unwrap();
+        while code.peek().is_some_and(|c| c.end() <= image.start()) { code.next(); }
+        let url = m[1].trim().trim_matches(['<', '>']);
+        let path = url.strip_prefix("file://").unwrap_or(url);
+        if !code.peek().is_some_and(|c| c.start() < image.end())
+            && crate::figures::asset_extension(Path::new(path)).is_none()
+            && evidence.iter().any(|c| c.path == path || c.source_path.as_deref() == Some(path)) {
+            String::new()
+        } else {
+            image.as_str().to_owned()
+        }
+    }).into_owned()
+}
+
 /// Keeps only the evidence that the prose cites and renumbers it by first use.
 /// Returns the rewritten answer and the kept evidence in label order.
 pub fn renumber_citations<'a>(answer: &str, evidence: &'a [Candidate]) -> (String, Vec<&'a Candidate>) {
+    renumber_labels(&filter_source_images(answer, evidence), evidence, &LABELS, false)
+}
+
+/// Task IDs refer to passages across all batches. Discard unknown model IDs
+/// rather than linking them to an unrelated source after renumbering.
+pub(crate) fn renumber_report<'a, T>(answer: &str, passages: &'a [T]) -> (String, Vec<&'a T>) {
+    static REPORT_LABELS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\[S(\d+(?:[ ,，]+S?\d+)*)\]").unwrap());
+    renumber_labels(answer, passages, &REPORT_LABELS, true)
+}
+
+fn renumber_labels<'a, T>(answer: &str, evidence: &'a [T], pattern: &Regex, drop_unknown: bool) -> (String, Vec<&'a T>) {
     // Code spans never carry citations; mask them so labels inside stay untouched.
     let mut protected = vec![];
     for m in CODE.find_iter(answer) {
@@ -82,7 +118,7 @@ pub fn renumber_citations<'a>(answer: &str, evidence: &'a [Candidate]) -> (Strin
     let mut order: Vec<usize> = vec![];
     let mut out = String::with_capacity(answer.len());
     let mut last = 0;
-    for m in LABELS.captures_iter(answer) {
+    for m in pattern.captures_iter(answer) {
         let whole = m.get(0).unwrap();
         let tail = &answer[whole.end()..];
         if in_code(whole.start()) || tail.starts_with(['(', ':']) {
@@ -106,7 +142,7 @@ pub fn renumber_citations<'a>(answer: &str, evidence: &'a [Candidate]) -> (Strin
                 labels.push(position + 1);
             }
         }
-        if labels.is_empty() {
+        if labels.is_empty() && !drop_unknown {
             continue;
         }
         out.push_str(&answer[last..whole.start()]);
@@ -215,7 +251,7 @@ fn parse_timestamp(value: &str) -> Option<i64> {
         .or_else(|| value.parse().ok())
 }
 
-/// A picture copied next to a note, shown between the answer and its sources.
+/// A picture copied next to a note and placed beside the passage that cites it.
 pub struct NoteFigure {
     /// Number of the cited source it came from, as printed in the answer.
     pub source: usize,
@@ -225,7 +261,7 @@ pub struct NoteFigure {
     pub relative: String,
 }
 
-fn link_target(relative: &str) -> String {
+pub(crate) fn link_target(relative: &str) -> String {
     relative
         .bytes()
         .map(|b| {
@@ -243,7 +279,177 @@ pub fn render(header: &NoteHeader, note_dir: &Path, answer: &str, english: bool)
     render_with_figures(header, note_dir, answer, english, &[])
 }
 
-/// Like [`render`], with the pictures of the cited sources between answer and sources.
+/// Rewrite only actual Markdown images, never examples in code blocks.
+/// None preserves the original link. An empty destination removes the image.
+pub(crate) fn rewrite_images(body: &str, mut resolve: impl FnMut(&str) -> Option<String>) -> String {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    let mut out = String::with_capacity(body.len());
+    let mut cursor = 0;
+    let mut seen = std::collections::HashSet::new();
+    for (event, range) in Parser::new_ext(body, Options::ENABLE_TABLES).into_offset_iter() {
+        let Event::Start(Tag::Image { dest_url, .. }) = event else { continue };
+        if range.start < cursor { continue; }
+        let Some(dest) = resolve(&dest_url) else { continue };
+        out.push_str(&body[cursor..range.start]);
+        if !dest.is_empty() && seen.insert(dest.clone()) {
+            let raw = &body[range.clone()];
+            let end = raw.find("](").or_else(|| raw.find("][")).unwrap_or(raw.len() - 1);
+            out.push_str(&raw[..=end]);
+            out.push_str(&format!("({dest})"));
+        }
+        cursor = range.end;
+    }
+    out.push_str(&body[cursor..]);
+    out
+}
+
+/// Keep the original Markdown intact. Use parser offsets so a picture never
+/// splits a paragraph, a table, a code fence or a nested list marker.
+fn inline_figures(answer: &str, figures: &[NoteFigure], english: bool) -> String {
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
+    struct Block {
+        end: usize,
+        at: usize,
+        indent: usize,
+        text: String,
+        pictures: Vec<usize>,
+    }
+    let mut blocks: Vec<Block> = vec![];
+    let mut owners: Vec<usize> = vec![];
+    let targets: Vec<_> = figures.iter().map(|f| link_target(&f.relative)).collect();
+    let mut placed = vec![false; figures.len()];
+    let mut skip_until = 0;
+    for (event, range) in Parser::new_ext(answer, Options::ENABLE_TABLES).into_offset_iter() {
+        if let Event::Start(Tag::Image { dest_url, .. }) = &event {
+            if let Some(index) = targets.iter().position(|link| link == dest_url.as_ref()) {
+                placed[index] = true;
+            }
+        }
+        if range.start < skip_until {
+            continue;
+        }
+        while owners.last().is_some_and(|&i| range.start >= blocks[i].end) {
+            owners.pop();
+        }
+        let parent = owners.last().map(|&i| &mut blocks[i]);
+        match event {
+            Event::Start(Tag::Link { .. } | Tag::Image { .. } | Tag::CodeBlock(_) | Tag::HtmlBlock) => {
+                skip_until = range.end;
+            }
+            Event::Start(Tag::List(_)) => {
+                // The parent's own figures go before its first sublist.
+                if let Some(block) = parent.filter(|b| b.indent > 0) {
+                    block.at = block.at.min(answer[..range.start].trim_end().len());
+                }
+            }
+            Event::Start(tag @ (Tag::Paragraph | Tag::Heading { .. } | Tag::BlockQuote(_) | Tag::Table(_) | Tag::Item)) => {
+                let item = matches!(tag, Tag::Item);
+                if parent.is_some_and(|b| !item || b.indent == 0) {
+                    continue;
+                }
+                let indent = if item {
+                    // Preserve the content column, including nested or numbered markers.
+                    let line_start = answer[..range.start].rfind('\n').map_or(0, |i| i + 1);
+                    let line = answer[range.clone()].lines().next().unwrap();
+                    let marker = line.trim_start_matches(|c: char| c.is_ascii_digit());
+                    range.start - line_start + line.len() - marker[1..].trim_start().len()
+                } else {
+                    0
+                };
+                owners.push(blocks.len());
+                blocks.push(Block {
+                    end: range.end,
+                    at: answer[..range.end].trim_end_matches(['\n', '\r']).len(),
+                    indent, text: String::new(), pictures: vec![],
+                });
+            }
+            Event::Text(text) => {
+                if let Some(block) = parent {
+                    block.text.push_str(&text);
+                }
+            }
+            Event::SoftBreak | Event::HardBreak | Event::Code(_) | Event::End(TagEnd::TableCell) => {
+                if let Some(block) = parent {
+                    block.text.push(' ');
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // As in the answer view, reserve explicit figure numbers first, even when
+    // an earlier paragraph already cited that passage.
+    static LABEL: LazyLock<Regex> = LazyLock::new(||
+        Regex::new(r"(?i)(?:图|figure|fig\.?)\s*([0-9]{1,4}(?:[-.][0-9]{1,4}){0,2})").unwrap());
+    let labels: Vec<Vec<_>> = figures.iter().map(|f| {
+        LABEL.captures_iter(&f.caption).map(|m| m.get(1).unwrap().as_str()).collect()
+    }).collect();
+    let sources: Vec<_> = blocks.iter().map(|b| cited_evidence(&b.text, usize::MAX)).collect();
+    for (block, cited) in blocks.iter_mut().zip(&sources) {
+        for number in LABEL.captures_iter(&block.text) {
+            let label = &number[1];
+            let matches = |i: usize| labels[i].contains(&label);
+            let preferred = figures.iter().enumerate().any(|(i, f)|
+                !placed[i] && matches(i) && cited.contains(&(f.source - 1)));
+            for (i, f) in figures.iter().enumerate() {
+                if !placed[i] && matches(i) && (!preferred || cited.contains(&(f.source - 1))) {
+                    block.pictures.push(i);
+                    placed[i] = true;
+                }
+            }
+        }
+    }
+    // Follow the view's two-per-block limit first. Notes have no gallery, so
+    // keep additional pictures at their first citation as well.
+    for limit in [2, usize::MAX] {
+        for (block, cited) in blocks.iter_mut().zip(&sources) {
+            for (i, f) in figures.iter().enumerate() {
+                if block.pictures.len() >= limit {
+                    break;
+                }
+                if !placed[i] && cited.contains(&(f.source - 1)) {
+                    block.pictures.push(i);
+                    placed[i] = true;
+                }
+            }
+        }
+    }
+
+    // Match the chat view's fallback for subscription images named by hash.
+    static HASH_NAME: LazyLock<Regex> = LazyLock::new(||
+        Regex::new(r"(?i)^[a-f0-9]{64}(?:\.(?:png|jpe?g|webp|gif|avif|svg))?$").unwrap());
+    let mut out = String::with_capacity(answer.len());
+    let mut cursor = 0;
+    for block in blocks.into_iter().filter(|b| !b.pictures.is_empty()) {
+        out.push_str(&answer[cursor..block.at]);
+        cursor = block.at;
+        let indent = " ".repeat(block.indent);
+        for i in block.pictures {
+            let figure = &figures[i];
+            let caption = figure.caption.replace(['[', ']'], "").replace(['\n', '\r', '\\', '<', '>'], " ");
+            let caption = if caption.trim().is_empty() || HASH_NAME.is_match(caption.trim()) {
+                if english { "Figure" } else { "图片" }
+            } else {
+                caption.trim()
+            };
+            let place = match (english, figure.page) {
+                (true, Some(page)) => format!("Source {}, page {page}", figure.source),
+                (true, None) => format!("Source {}", figure.source),
+                (false, Some(page)) => format!("来源 {}，第 {page} 页", figure.source),
+                (false, None) => format!("来源 {}", figure.source),
+            };
+            out.push_str(&format!("\n\n{indent}![{caption}]({})  \n{indent}*{place}*", link_target(&figure.relative)));
+        }
+        if cursor < answer.len() && !answer[cursor..].starts_with("\n\n") {
+            out.push('\n');
+        }
+    }
+    out.push_str(&answer[cursor..]);
+    out
+}
+
+/// Like [`render`], with the cited pictures embedded in the answer.
 pub fn render_with_figures(header: &NoteHeader, note_dir: &Path, answer: &str, english: bool, figures: &[NoteFigure]) -> String {
     let mut out = String::new();
     out.push_str("---\nsag_note: ");
@@ -288,23 +494,12 @@ pub fn render_with_figures(header: &NoteHeader, note_dir: &Path, answer: &str, e
         }
     }
     out.push_str("\n---\n\n");
-    out.push_str(answer.trim_end());
-    out.push('\n');
-    if !figures.is_empty() {
-        out.push_str(if english { "\n## Figures\n\n" } else { "\n## 图片\n\n" });
-        for figure in figures {
-            let caption = figure.caption.replace(['[', ']'], "");
-            let caption = if caption.trim().is_empty() { (if english { "Figure" } else { "图片" }).to_owned() } else { caption };
-            out.push_str(&format!("![{caption}]({})\n", link_target(&figure.relative)));
-            let place = match (english, figure.page) {
-                (true, Some(page)) => format!("Source {}, page {page}", figure.source),
-                (true, None) => format!("Source {}", figure.source),
-                (false, Some(page)) => format!("来源 {}，第 {page} 页", figure.source),
-                (false, None) => format!("来源 {}", figure.source),
-            };
-            out.push_str(&format!("*{place}*\n\n"));
-        }
+    if figures.is_empty() {
+        out.push_str(answer.trim_end());
+    } else {
+        out.push_str(&inline_figures(answer.trim_end(), figures, english));
     }
+    out.push('\n');
     if !header.sources.is_empty() {
         out.push_str(if english { "\n## Sources\n\n" } else { "\n## 依据\n\n" });
         for source in &header.sources {
@@ -355,6 +550,20 @@ fn parse_pair(value: &str) -> Result<(usize, usize)> {
     Ok((a, b))
 }
 
+// A single YAML flow value keeps user-defined Markdown metadata byte-for-byte intact.
+#[derive(serde::Deserialize)]
+struct ManualSources {
+    standalone: bool,
+    excerpt_of: Option<String>,
+    sources: Vec<NoteSource>,
+}
+pub(crate) fn excerpt_of(body: &str, dir: &Path) -> Result<Option<String>> {
+    if !is_note(body) { return Ok(None); }
+    let Some(value) = body.lines().nth(2).and_then(|s| s.strip_prefix("sag_manual: ")) else { return Ok(None) };
+    let refs: ManualSources = serde_json::from_str(value)?;
+    Ok(refs.excerpt_of.map(|p| resolve(dir, &p)))
+}
+
 /// Parses a note. Relative paths resolve against `note_dir`.
 pub fn parse(body: &str, note_dir: &Path) -> Result<NoteHeader> {
     let (front, _) = split_frontmatter(body).context("缺少 frontmatter")?;
@@ -375,6 +584,16 @@ pub fn parse(body: &str, note_dir: &Path) -> Result<NoteHeader> {
         let value = value.trim();
         match key.trim() {
             "sag_note" => version = Some(value.parse::<u32>().context("sag_note 版本无效")?),
+            "sag_manual" => {
+                let manual: ManualSources = serde_json::from_str(value)?;
+                for mut source in manual.sources {
+                    anyhow::ensure!(source.start_byte <= source.end_byte && source.start_line <= source.end_line, "来源范围无效");
+                    source.path = resolve(note_dir, &source.path);
+                    source.display_path = source.display_path.map(|p| resolve(note_dir, &p));
+                    header.sources.push(source);
+                }
+                if manual.standalone { break; }
+            }
             "question" => header.question = unquote(value)?,
             "asked_at" => header.asked_at = parse_timestamp(value),
             "model" => header.model = unquote(value)?,
@@ -452,6 +671,8 @@ pub fn parse(body: &str, note_dir: &Path) -> Result<NoteHeader> {
         Some(v) => bail!("笔记格式版本 {v} 高于当前支持的 {FORMAT_VERSION}"),
         None => bail!("不是 SAG 笔记：缺少 sag_note"),
     }
+    let mut ids = std::collections::HashSet::new();
+    anyhow::ensure!(header.sources.iter().all(|s| ids.insert(s.id)), "重复的引用编号");
     Ok(header)
 }
 
@@ -686,6 +907,13 @@ mod tests {
     }
 
     #[test]
+    fn report_labels_keep_passage_identity_and_ignore_code_and_links() {
+        let (text, kept) = renumber_report("甲[S3][S1]乙[S3，S1]丙[S0][S48] `[S2]` [S2](url)", &[1, 2, 3]);
+        assert_eq!(text, "甲[1][2]乙[1][2]丙 `[S2]` [S2](url)");
+        assert_eq!(kept, vec![&3, &1]);
+    }
+
+    #[test]
     fn citations_are_renumbered_by_first_use_and_only_cited_sources_kept() {
         let evidence: Vec<Candidate> = (0..4).map(|i| candidate(&format!("/k/{i}.md"), "x", 0, "h")).collect();
         let (text, kept) = renumber_citations("见 [3]，还有 [1, 3] 与 `[2]`，无效 [9]。[4](link) 也不算。", &evidence);
@@ -733,7 +961,7 @@ mod tests {
     }
 
     #[test]
-    fn notes_list_their_figures_between_the_answer_and_the_sources() {
+    fn notes_place_figures_at_the_first_citation_and_keep_source_details() {
         let dir = Path::new("/notes");
         let header = NoteHeader { question: "q".into(), asked_at: None, model: String::new(), scope: vec![], sources: vec![
             NoteSource { id: 1, path: "/k/a.md".into(), display_path: None, hash: "h".into(), start_byte: 0, end_byte: 1, start_line: 1, end_line: 1, text: "x".into() },
@@ -742,16 +970,77 @@ mod tests {
             NoteFigure { source: 1, caption: "收入 [图1]".into(), page: Some(3), relative: "我的 笔记.assets/fig-0123.png".into() },
             NoteFigure { source: 1, caption: String::new(), page: None, relative: "n.assets/fig-4567.png".into() },
         ];
-        let body = render_with_figures(&header, dir, "答案 [1]。", false, &figures);
-        let section = body.find("## 图片").unwrap();
-        assert!(body.find("答案 [1]。").unwrap() < section && section < body.find("## 依据").unwrap());
+        let body = render_with_figures(&header, dir, "答案 [1]。\n\n下一段 [1]。", false, &figures);
+        assert!(!body.contains("## 图片"));
+        assert!(body.contains("答案 [1]。\n\n![收入 图1]"));
+        assert!(body.find("fig-4567").unwrap() < body.find("下一段").unwrap());
+        assert!(body.find("下一段").unwrap() < body.find("## 依据").unwrap());
+        assert_eq!(body.matches("![").count(), 2);
         assert!(body.contains("![收入 图1](%E6%88%91%E7%9A%84%20%E7%AC%94%E8%AE%B0.assets/fig-0123.png)"));
         assert!(body.contains("*来源 1，第 3 页*") && body.contains("![图片](n.assets/fig-4567.png)"));
         let english = render_with_figures(&header, dir, "Answer [1].", true, &figures);
-        assert!(english.contains("## Figures") && english.contains("*Source 1, page 3*"));
+        assert!(!english.contains("## Figures") && english.contains("*Source 1, page 3*"));
+        assert!(english.contains("Answer [1].\n\n![收入 图1]"));
         assert_eq!(render(&header, dir, "答案 [1]。", false), render_with_figures(&header, dir, "答案 [1]。", false, &[]));
         // The section never disturbs the anchors a note is verified against.
         assert_eq!(parse(&body, dir).unwrap().sources, parse(&render(&header, dir, "答案 [1]。", false), dir).unwrap().sources);
+    }
+
+    #[test]
+    fn numbered_figures_prefer_the_matching_passage_and_later_explicit_mentions() {
+        let figures = [
+            NoteFigure { source: 1, caption: "Figure 15-1".into(), page: None, relative: "one.png".into() },
+            NoteFigure { source: 1, caption: "Figure 15-2".into(), page: None, relative: "two.png".into() },
+            NoteFigure { source: 2, caption: "图 15-1".into(), page: None, relative: "other.png".into() },
+        ];
+        let answer = "简介 [1]。\n\n见图 15-1 [2]。\n\n详见 Fig. 15-2 [1]。\n\nFigure 15-1 [1]。";
+        let body = super::inline_figures(answer, &figures, false);
+        assert!(body.starts_with("简介 [1]。\n\n见图 15-1 [2]。\n\n![图 15-1](other.png)"));
+        assert!(body.contains("详见 Fig. 15-2 [1]。\n\n![Figure 15-2](two.png)"));
+        assert!(body.contains("Figure 15-1 [1]。\n\n![Figure 15-1](one.png)"));
+    }
+
+    #[test]
+    fn long_notes_keep_all_cited_pictures_in_their_sections() {
+        let figures: Vec<_> = [1, 2, 4, 5, 7, 7, 8, 9, 10, 11, 11, 12, 13, 14, 15, 16, 17, 17]
+            .into_iter().enumerate().map(|(i, source)| NoteFigure {
+                source, caption: "abcdef01".repeat(8), page: None, relative: format!("笔记.assets/{i}.jpg"),
+            }).collect();
+        let answer = "### 甲\n\n资料 [1][1]。\n\n资料 [2][3]。\n\n### 乙\n\n资料 [4]。\n\n资料 [5][6]。\n\n资料 [7]。\n\n### 丙\n\n资料 [8]。\n\n资料 [9][9]。\n\n资料 [10]。\n\n### 丁\n\n资料 [11]。\n\n资料 [12]。\n\n资料 [13]。\n\n### 戊\n\n资料 [14][15]。\n\n资料 [16][17]。\n\n### 总结\n\n再次引用 [1][2][4][11]。";
+        let body = inline_figures(answer, &figures, false);
+        let counts: Vec<_> = body.split("### ").skip(1).map(|s| s.matches("![图片]").count()).collect();
+        assert_eq!(counts, [2, 4, 3, 4, 5, 0]);
+        assert!(!body.contains("abcdef01"));
+        for i in 0..figures.len() {
+            assert_eq!(body.matches(&format!("/{i}.jpg")).count(), 1);
+        }
+    }
+
+    #[test]
+    fn inline_images_stay_in_list_items_and_outside_code_and_tables() {
+        let figures = [
+            NoteFigure { source: 1, caption: "图 1".into(), page: None, relative: "outer.png".into() },
+            NoteFigure { source: 2, caption: "图 2".into(), page: None, relative: "inner.png".into() },
+            NoteFigure { source: 3, caption: "图 3".into(), page: None, relative: "table.png".into() },
+        ];
+        let answer = "```md\n图 1 [1]\n```\n\n`图 2 [2]` [3](https://example.org)\n\n1. 外层 [1]\n   - 内层 [2]\n2. 下项\n\n| 项目 |\n| --- |\n| 数值 [3] |\n\n结尾";
+        let body = super::inline_figures(answer, &figures, false);
+        assert!(body.contains("1. 外层 [1]\n\n   ![图 1](outer.png)"), "{body}");
+        assert!(body.contains("   - 内层 [2]\n\n     ![图 2](inner.png)"), "{body}");
+        assert!(body.contains("| 数值 [3] |\n\n![图 3](table.png)"), "{body}");
+        assert!(body.ends_with("结尾"));
+        use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+        let mut depth = 0;
+        let mut depths = vec![];
+        for event in Parser::new(&body) {
+            match event {
+                Event::Start(Tag::Item) => depth += 1,
+                Event::End(TagEnd::Item) => depth -= 1,
+                Event::Start(Tag::Image { .. }) => depths.push(depth),
+                _ => {}
+            }
+        }
+        assert_eq!(depths, [1, 2, 0]);
     }
 
     #[test]

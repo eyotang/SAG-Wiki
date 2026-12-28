@@ -79,17 +79,19 @@ Removing a directory from the knowledge base clears only its index and registrat
 
 ### Quick search
 
-Local FTS5 BM25 merges hits by file and paginates them, displaying 20 files per page without calling a model. Database queries are separate from source-file verification. Only candidate content needed for the response is reconstructed.
+FTS5 BM25 retrieves matching passages. A local decision tree reranks the top 100 without calling Jev. Results are grouped by file, with 20 files per page. Database queries are separate from source-file verification. Only candidate content needed for the response is reconstructed.
 
 ### SAG2 semantic retrieval
 
 BM25 recalls candidates, Jev judges evidence relevance, configured term expansion drives subsequent retrieval, and candidates are sorted locally by relevance score after each round. Statistics, query and term-frequency caches are reused and invalidated by index version. Candidates exceeding a single model request's budget are processed in batches while keeping chunks intact.
 
+Deep file search on the desktop, HTTP API, and MCP retrieves up to 100 new passages per round with BM25. A local decision tree uses file names, section headings, and text to select up to 50 for Jev. Later rounds also rescore some earlier passages.
+
 Q&A uses the configured candidate and result counts. Desktop deep search shows the final round’s results first, then appends other scored matches from earlier rounds, with a limit of 100 files. In CLI semantic search, `-m` caps the number of retrieved candidates used to assemble the output. All share the same underlying retrieval implementation.
 
 ### Q&A and tools
 
-The answer model calls built-in `search`, `list`, `read`, `grep` or configured external MCP tools as needed. Each turn shares a context budget. Tool calls are unlimited by default, with an optional shared limit. Tool results carry stable source numbers, and answer citations refer to the corresponding original sources.
+The answer model calls built-in `search`, `list`, `read`, `grep` or configured external MCP tools as needed. Each turn has a shared [context budget and tool-call limit](/en/docs/chat-settings#request-settings-shared-by-all-models). Tool results carry stable source numbers, and answer citations refer to the corresponding original sources.
 
 Request failures, context-limit violations, changed files and indexes that are not ready return explicit states without silently switching algorithms. See [Built-in MCP tools](https://github.com/Zleap-AI/SAG-Wiki/blob/main/docs/en/mcp-tools.md) for the protocol.
 
@@ -113,4 +115,4 @@ Closing the window hides the desktop. On macOS, exiting the client leaves the se
 
 The core is linked only into the `sag` executable. Desktop depends only on the protocol and client. Desktop packages bundle native CLIs from the same build, while npm packages distribute only the CLI launcher and prebuilt native programs. See the [development guide](/en/docs/development) for builds and [npm publishing](https://github.com/Zleap-AI/SAG-Wiki/blob/main/docs/en/npm-publishing.md) for distribution. Dependency licenses are stored in `src-tauri/licenses/`.
 
-When MinerU is enabled, supported documents use MinerU, then the applicable built-in anydoc parser and local Docling on failure. Runtime defaults and validation live in `protocol/src/runtime.rs`; see [Runtime settings](/en/docs/preferences#runtime-settings).
+When MinerU is enabled, supported documents use MinerU, then the applicable built-in anydoc parser and local Docling on failure. Runtime defaults and validation live in `protocol/src/runtime.rs`; see [Runtime settings](/en/docs/file-settings#runtime-settings).

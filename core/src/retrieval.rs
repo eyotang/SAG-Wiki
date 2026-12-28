@@ -1,7 +1,7 @@
 pub use sag_protocol::{Term,Trace};
 use crate::{
-    store::{SearchScope, Store},
-    text::{match_query, quote, tokenize},
+    store::{ScopedStatistics, SearchScope, Store},
+    text::{quote, search_terms, tokenize},
     types::{Candidate, Retrieval},
 };
 use anyhow::{bail, Result};
@@ -52,6 +52,17 @@ pub fn expansion_terms(
     seeds: &[Candidate],
     limit: usize,
 ) -> Result<Vec<Term>> {
+    expansion_terms_in_scope(store, query, seeds, limit, None, &CancellationToken::new())
+}
+
+fn expansion_terms_in_scope(
+    store: &Store,
+    query: &str,
+    seeds: &[Candidate],
+    limit: usize,
+    statistics: Option<&ScopedStatistics>,
+    cancel: &CancellationToken,
+) -> Result<Vec<Term>> {
     let query_words = tokenize(query);
     let query_set: HashSet<_> = query_words.iter().cloned().collect();
     let max_score = seeds.iter().map(|s| s.score).fold(0., f64::max);
@@ -76,9 +87,12 @@ pub fn expansion_terms(
         }
         passages.push((seed, parts));
     }
-    let total = store.chunk_count()? as f64;
     let vocabulary: Vec<_> = vocabulary.into_iter().collect();
-    let frequencies: HashMap<_, _> = store.frequencies(&vocabulary)?.into_iter()
+    let (total, counts) = match statistics {
+        Some(stats) => (stats.chunks as f64, stats.frequencies(store, &vocabulary, true, cancel)?),
+        None => (store.chunk_count()? as f64, store.frequencies(&vocabulary)?),
+    };
+    let frequencies: HashMap<_, _> = counts.into_iter()
         .map(|(term, count)| (term, count as f64)).collect();
     let idf = |term: &str| {
         let df = frequencies[term];
@@ -163,6 +177,24 @@ pub fn interleave(lists: Vec<Vec<Candidate>>, limit: usize) -> Vec<Candidate> {
     }
     result
 }
+
+fn select_deep_passages(query: &str, terms: &[String], candidates: &mut Vec<Candidate>) {
+    const LIMIT: usize = 50;
+    if candidates.len() <= LIMIT {
+        return;
+    }
+    // Expansion interleaves term lists. The tree needs BM25 order for rank and
+    // score gaps, but Jev and its evidence must keep the original retrieval order.
+    candidates.sort_unstable_by(|a, b| a.bm25.total_cmp(&b.bm25).then(a.id.cmp(&b.id)));
+    let keep: HashSet<_> = crate::quick_rank::order(query, terms, candidates)
+        .into_iter()
+        .take(LIMIT)
+        .map(|i| candidates[i].id)
+        .collect();
+    candidates.retain(|c| keep.contains(&c.id));
+    candidates.sort_unstable_by_key(|c| c.order);
+}
+
 fn rank(mut candidates: Vec<Candidate>) -> Vec<Candidate> {
     candidates.sort_by(|a, b| {
         b.score
@@ -171,6 +203,80 @@ fn rank(mut candidates: Vec<Candidate>) -> Vec<Candidate> {
             .then(a.id.cmp(&b.id))
     });
     candidates
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetrievalProgress {
+    pub stage: &'static str,
+    pub count: usize,
+    pub round: Option<usize>,
+    pub total_rounds: Option<usize>,
+}
+
+#[derive(Default)]
+struct SearchTrackerState {
+    round: Option<usize>,
+    total_rounds: Option<usize>,
+    pool_size: usize,
+}
+
+pub struct SearchProgressTracker {
+    started: std::time::Instant,
+    state: std::sync::Mutex<SearchTrackerState>,
+}
+
+impl SearchProgressTracker {
+    pub fn new(total_rounds: usize) -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            state: std::sync::Mutex::new(SearchTrackerState {
+                round: None,
+                total_rounds: Some(total_rounds),
+                pool_size: 0,
+            }),
+        }
+    }
+
+    pub fn retrieval(
+        &self,
+        update: RetrievalProgress,
+    ) -> (&'static str, usize, crate::types::SearchProgress) {
+        let mut state = self.state.lock().unwrap();
+        state.round = update.round;
+        if update.total_rounds.is_some() {
+            state.total_rounds = update.total_rounds;
+        }
+        if update.stage == "Jev 正在判断相关原文" {
+            state.pool_size = update.count;
+        }
+        let progress = crate::types::SearchProgress {
+            round: state.round,
+            total_rounds: state.total_rounds,
+            completed: None,
+            total: None,
+            elapsed_ms: Some(self.started.elapsed().as_millis() as u64),
+            heartbeat: false,
+            detail: None,
+        };
+        (update.stage, update.count, progress)
+    }
+
+    pub fn score(
+        &self,
+        update: crate::models::ScoreProgress,
+    ) -> (&'static str, usize, crate::types::SearchProgress) {
+        let state = self.state.lock().unwrap();
+        let progress = crate::types::SearchProgress {
+            round: state.round,
+            total_rounds: state.total_rounds,
+            completed: Some(update.completed_batches),
+            total: Some(update.total_batches),
+            elapsed_ms: Some(self.started.elapsed().as_millis() as u64),
+            heartbeat: update.heartbeat,
+            detail: update.detail,
+        };
+        ("Jev 正在判断相关原文", state.pool_size, progress)
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -191,9 +297,26 @@ where
     F: FnMut(Vec<Candidate>, Vec<Candidate>) -> Fut,
     Fut: Future<Output = Result<Vec<Candidate>>>,
 {
-    let mut options = options.clone();
-    options.candidate_k = 100;
-    retrieve_inner(store, query, SearchScope::Paths(scope), &[], &options, cancel, Some(100), score, progress).await
+    search_with_details(store, query, scope, options, cancel, score, |update| {
+        progress(update.stage, update.count);
+    })
+    .await
+}
+pub async fn search_with_details<F, Fut>(
+    store: &Store,
+    query: &str,
+    scope: &[String],
+    options: &Retrieval,
+    cancel: &CancellationToken,
+    score: F,
+    progress: impl Fn(RetrievalProgress),
+) -> Result<SearchOutput>
+where
+    F: FnMut(Vec<Candidate>, Vec<Candidate>) -> Fut,
+    Fut: Future<Output = Result<Vec<Candidate>>>,
+{
+    retrieve_in_scope_with_details(store, query, SearchScope::Paths(scope), &[], options,
+        ResultMode::Files, cancel, score, progress).await
 }
 pub async fn retrieve<F, Fut>(
     store: &Store,
@@ -225,7 +348,40 @@ where
     F: FnMut(Vec<Candidate>, Vec<Candidate>) -> Fut,
     Fut: Future<Output = Result<Vec<Candidate>>>,
 {
-    retrieve_inner(store, query, scope, references, options, cancel, None, score, progress).await
+    retrieve_in_scope_with_details(store, query, scope, references, options, ResultMode::Passages, cancel, score, |update| {
+        progress(update.stage, update.count);
+    })
+    .await
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ResultMode {
+    Files,
+    Passages,
+}
+
+pub(crate) async fn retrieve_in_scope_with_details<F, Fut>(
+    store: &Store,
+    query: &str,
+    scope: SearchScope<'_>,
+    references: &[String],
+    options: &Retrieval,
+    mode: ResultMode,
+    cancel: &CancellationToken,
+    score: F,
+    progress: impl Fn(RetrievalProgress),
+) -> Result<SearchOutput>
+where
+    F: FnMut(Vec<Candidate>, Vec<Candidate>) -> Fut,
+    Fut: Future<Output = Result<Vec<Candidate>>>,
+{
+    let mut options = options.clone();
+    let file_limit = if mode == ResultMode::Files {
+        options.candidate_k = 100;
+        Some(100)
+    } else {
+        None
+    };
+    retrieve_inner(store, query, scope, references, &options, cancel, file_limit, score, progress).await
 }
 async fn retrieve_inner<F, Fut>(
     store: &Store,
@@ -236,7 +392,7 @@ async fn retrieve_inner<F, Fut>(
     cancel: &CancellationToken,
     file_limit: Option<usize>,
     mut score: F,
-    progress: impl Fn(&str, usize),
+    progress: impl Fn(RetrievalProgress),
 ) -> Result<SearchOutput>
 where
     F: FnMut(Vec<Candidate>, Vec<Candidate>) -> Fut,
@@ -245,11 +401,18 @@ where
     let version = store.version()?;
     if options.max_hops > 2 { bail!("SAG2 V10 最多扩展两轮") }
     if cancel.is_cancelled() { bail!("已停止") }
-    progress("正在加载搜索索引", 0);
+    let total_rounds = options.max_hops + 1;
+    progress(RetrievalProgress {
+        stage: "正在加载搜索索引",
+        count: 0,
+        round: None,
+        total_rounds: Some(total_rounds),
+    });
     if cancel.is_cancelled() { bail!("已停止") }
-    let corpus = store.retrieval_statistics_in_scope(scope, references, cancel)?;
+    let corpus = store.retrieval_titles_in_scope(scope, references, cancel)?;
     let repaired = corpus.repair(query, |term| store.has_candidate_match_in_scope(&quote(term), scope, references, &[]))?;
-    let expression = match_query(&repaired);
+    let query_terms = search_terms(&repaired);
+    let expression = query_terms.iter().map(|t| quote(t)).collect::<Vec<_>>().join(" OR ");
     if expression.is_empty() && references.is_empty() {
         return Ok(SearchOutput {
             results: vec![],
@@ -260,6 +423,10 @@ where
         String::from("\"\"")
     } else {
         expression
+    };
+    let statistics = match scope {
+        SearchScope::Help(_) => None,
+        _ => store.scoped_statistics(version, scope, references, cancel)?,
     };
     let mut retained: Vec<Candidate> = vec![];
     let mut frontier = vec![];
@@ -280,32 +447,43 @@ where
             break;
         }
         let mut terms = if hop > 0 {
-            expansion_terms(store, query, &frontier, options.expansion_term_limit)?
+            expansion_terms_in_scope(store, query, &frontier, options.expansion_term_limit, statistics.as_deref(), cancel)?
         } else {
             vec![]
         };
         if hop > 0 && terms.is_empty() {
             break;
         };
-        progress(
-            if hop == 0 {
+        progress(RetrievalProgress {
+            stage: if hop == 0 {
                 "正在检索原文"
             } else {
                 "正在扩展检索"
             },
-            hop,
-        );
+            count: hop,
+            round: Some(hop + 1),
+            total_rounds: Some(total_rounds),
+        });
         let excluded: Vec<i64> = seen.iter().copied().collect();
         corpus.resolve_terms_in_scope(store, &mut terms, scope, references, &excluded)?;
+        // FTS5 assigns phrase indices in expression order, including duplicates.
+        let scoped_rank = statistics.as_ref().map(|stats| {
+            let phrases = terms.iter().map(|t| t.term.clone()).chain(query_terms.iter().cloned()).collect::<Vec<_>>();
+            stats.rank(store, &phrases, cancel)
+        }).transpose()?;
         let candidates = if hop == 0 {
-            let hits = store.candidate_query_in_scope(
+            let mut hits = store.candidate_query_with_rank(
                 &expression,
                 None,
                 scope,
                 references,
                 &excluded,
                 options.candidate_k,
+                scoped_rank.as_ref(),
             )?;
+            if file_limit.is_some() {
+                select_deep_passages(query, &query_terms, &mut hits);
+            }
             for c in hits.iter().take(5) {
                 protected.insert(c.id, c.clone());
             }
@@ -348,8 +526,13 @@ where
                 references,
                 &excluded,
                 options.candidate_k,
+                scoped_rank.as_ref(),
             )?;
-            interleave(lists, options.candidate_k)
+            let mut hits = interleave(lists, options.candidate_k);
+            if file_limit.is_some() {
+                select_deep_passages(query, &query_terms, &mut hits);
+            }
+            hits
         };
         if candidates.is_empty() {
             break;
@@ -391,7 +574,12 @@ where
             terms,
             evidence: evidence.iter().map(|c: &Candidate| c.id).collect(),
         });
-        progress("Jev 正在判断相关原文", pool.len());
+        progress(RetrievalProgress {
+            stage: "Jev 正在判断相关原文",
+            count: pool.len(),
+            round: Some(hop + 1),
+            total_rounds: Some(total_rounds),
+        });
         retained = rank(score(pool.into_values().collect(), evidence).await?);
         latest.extend(retained.iter().map(|c| (c.id,c.clone())));
         if cancel.is_cancelled() {
@@ -516,6 +704,62 @@ mod tests {
         assert!(names[0].2.contains("smith"));
     }
     #[tokio::test]
+    async fn deep_search_details_track_rounds_and_score_heartbeats() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = dir.path().join("files");
+        std::fs::create_dir(&files).unwrap();
+        std::fs::write(files.join("match.txt"), "nebula evidence.").unwrap();
+        let store = Store::open(&dir.path().join("index.sqlite")).unwrap();
+        let root = store.add_root(&files).unwrap();
+        store.scan(&root, |_| {}).unwrap();
+        let options = Retrieval { max_hops: 1, ..Default::default() };
+        let tracker = SearchProgressTracker::new(options.max_hops + 1);
+        let emitted = std::sync::Mutex::new(Vec::new());
+        search_with_details(
+            &store,
+            "nebula",
+            &[],
+            &options,
+            &CancellationToken::new(),
+            |mut candidates, _| {
+                let (stage, count, progress) = tracker.score(crate::models::ScoreProgress {
+                    completed_batches: 0,
+                    total_batches: 2,
+                    heartbeat: true,
+                    detail: None,
+                });
+                emitted.lock().unwrap().push((stage, count, progress));
+                async move {
+                    for candidate in &mut candidates {
+                        candidate.score = 0.9;
+                    }
+                    Ok(candidates)
+                }
+            },
+            |update| {
+                emitted.lock().unwrap().push(tracker.retrieval(update));
+            },
+        )
+        .await
+        .unwrap();
+        let emitted = emitted.into_inner().unwrap();
+        assert!(emitted.iter().any(|(stage, _, progress)| {
+            *stage == "正在加载搜索索引" && progress.round.is_none() && progress.total_rounds == Some(2)
+        }));
+        assert!(emitted.iter().any(|(stage, _, progress)| {
+            *stage == "正在检索原文" && progress.round == Some(1) && progress.total_rounds == Some(2)
+        }));
+        assert!(emitted.iter().any(|(stage, count, progress)| {
+            *stage == "Jev 正在判断相关原文"
+                && *count == 1
+                && progress.heartbeat
+                && progress.round == Some(1)
+                && progress.total_rounds == Some(2)
+                && progress.completed == Some(0)
+                && progress.total == Some(2)
+        }));
+    }
+    #[tokio::test]
     async fn deep_search_reuses_preparation_and_refreshes_after_index_changes() {
         let dir = tempfile::tempdir().unwrap();
         let files = dir.path().join("files");
@@ -568,6 +812,28 @@ mod tests {
         assert_eq!(output.err().unwrap().to_string(), "已停止");
     }
 
+    #[test]
+    fn deep_selection_uses_section_headings_and_preserves_interleaved_order() {
+        let mut hits: Vec<_> = (0..100).rev().enumerate().map(|(order, id)| {
+            let mut hit = c(id);
+            hit.order = order;
+            hit.bm25 = -1.;
+            hit.title = "document.md".into();
+            hit.content = "text ".repeat(10) + "知识库备份 more contents";
+            hit
+        }).collect();
+        let terms = ["知识库".to_owned(), "备份".to_owned()];
+        let mut plain = hits.clone();
+        select_deep_passages("知识库备份", &terms, &mut plain);
+        assert_eq!(plain.iter().map(|c| c.id).collect::<Vec<_>>(), (0..50).rev().collect::<Vec<_>>());
+        hits[49].heading = "入门 / 示例 / 知识库备份".into();
+        select_deep_passages("知识库备份", &terms, &mut hits);
+        assert_eq!(hits.len(), 50);
+        assert_eq!(hits[0].id, 50);
+        assert_eq!(hits[0].heading, "入门 / 示例 / 知识库备份");
+        assert!(hits.windows(2).all(|pair| pair[0].order < pair[1].order));
+    }
+
     #[tokio::test]
     async fn deep_search_returns_one_hundred_ranked_files_without_changing_answer_limits() {
         let dir = tempfile::tempdir().unwrap();
@@ -592,8 +858,10 @@ mod tests {
         assert_eq!(output.results.iter().map(|c| c.path.as_str()).collect::<HashSet<_>>().len(), 100);
         assert_eq!(output.results.iter().map(|c| c.id).collect::<HashSet<_>>().len(), 100);
         assert_eq!(output.results.first().unwrap().title, "file-000.txt");
-        assert!(output.trace.len() <= 3);
+        assert_eq!(output.trace.iter().map(|t| t.candidates.len()).collect::<Vec<_>>(), [50, 50]);
+        let options = Retrieval { candidate_k: 80, ..options };
         let answer = retrieve(&store, "nebula", &[], &[], &options, &CancellationToken::new(), score, |_, _| {}).await.unwrap();
+        assert_eq!(answer.trace[0].candidates.len(), 80);
         assert_eq!(answer.results.len(), 10);
     }
     #[tokio::test]
@@ -608,14 +876,82 @@ mod tests {
         let store = Store::open(&dir.path().join("index.sqlite")).unwrap();
         let root = store.add_root(&files).unwrap();
         store.scan(&root, |_| {}).unwrap();
-        let output = search(&store, "nebula", &[], &Retrieval::default(), &CancellationToken::new(), |mut candidates, _| async move {
+        let options = Retrieval { max_hops: 2, ..Retrieval::default() };
+        let output = search(&store, "nebula", &[], &options, &CancellationToken::new(), |mut candidates, _| async move {
             for candidate in &mut candidates { candidate.score = 0.8; }
             Ok(candidates)
         }, |_, _| {}).await.unwrap();
+        assert_eq!(output.trace.iter().map(|t| t.candidates.len()).collect::<Vec<_>>(), [50, 50, 50]);
         assert!(output.results.len() > 100);
         assert!(output.results.iter().map(|c| &c.path).collect::<HashSet<_>>().len() < 100);
         assert_eq!(output.results.iter().map(|c| c.id).collect::<HashSet<_>>().len(), output.results.len());
     }
+    #[tokio::test]
+    async fn deep_search_statistics_match_the_selected_library() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let a = dir.path().join("selected");
+        let b = dir.path().join("other");
+        std::fs::create_dir(&a)?;
+        std::fs::create_dir(&b)?;
+        for (file, body) in [
+            ("seed", "nebula alpha beta"),
+            ("one", "alpha"),
+            ("two", "beta"),
+            ("three", "beta"),
+        ] {
+            std::fs::write(a.join(format!("{file}.txt")), body)?;
+        }
+        let store = Store::open(&dir.path().join("index.sqlite"))?;
+        let selected = store.add_root(&a)?;
+        store.scan(&selected, |_| {})?;
+        let scope = [selected.clone()];
+        let files = store.files()?.into_iter().map(|file| file.path).collect::<Vec<_>>();
+        async fn run(store: &Store, scope: SearchScope<'_>, query: &str) -> Result<SearchOutput> {
+            let options = Retrieval { expansion_term_limit: 1, ..Default::default() };
+            retrieve_in_scope(store, query, scope, &[], &options, &CancellationToken::new(),
+                |mut candidates, _| async move {
+                    for c in &mut candidates { c.score = 0.8; }
+                    Ok(candidates)
+                }, |_, _| {}).await
+        }
+        let baseline = run(&store, SearchScope::Paths(&scope), "nebula").await?;
+        assert_eq!(baseline.trace[1].terms[0].term, "alpha");
+        let ranked = run(&store, SearchScope::Paths(&scope), "alpha beta").await?;
+        let outside = store.add_root(&b)?;
+        for i in 0..20 {
+            std::fs::write(b.join(format!("{i}.txt")), "alpha alpha alpha outside")?;
+        }
+        store.scan(&outside, |_| {})?;
+        // Warm the whole-library statistics and the fast search cache first.
+        let global = run(&store, SearchScope::Paths(&[]), "nebula").await?;
+        assert_eq!(global.trace[1].terms[0].term, "beta");
+        let query = crate::text::match_query("alpha beta");
+        let fast = store.candidate_query(&query, None, &scope, &[], &[], 50)?;
+        assert_ne!(fast[0].id, ranked.trace[0].candidates[0]);
+        // Help filters candidates by language while retaining global BM25 and expansion.
+        let help = run(&store, SearchScope::Help(&scope), "nebula").await?;
+        assert_eq!(help.trace[1].terms[0].term, "beta");
+        let help = run(&store, SearchScope::Help(&scope), "alpha beta").await?;
+        assert_eq!(help.trace[0].candidates, fast.iter().map(|c| c.id).collect::<Vec<_>>());
+        for selection in [SearchScope::Paths(&scope), SearchScope::Files(&files)] {
+            let actual = run(&store, selection, "nebula").await?;
+            assert_eq!(serde_json::to_value(actual.trace)?, serde_json::to_value(&baseline.trace)?);
+            let actual = run(&store, selection, "alpha beta").await?;
+            assert_eq!(actual.trace[0].candidates, ranked.trace[0].candidates);
+            for (hit, expected) in actual.results.iter().zip(&ranked.results) {
+                assert_eq!(hit.id, expected.id);
+                assert!((hit.bm25 - expected.bm25).abs() < 1e-12);
+            }
+        }
+        assert_eq!(store.candidate_query(&query, None, &scope, &[], &[], 50)?[0].id, fast[0].id);
+        assert!(run(&store, SearchScope::Files(&[]), "nebula").await?.results.is_empty());
+        std::fs::write(a.join("new.txt"), "alpha")?;
+        std::fs::write(a.join("more.txt"), "alpha")?;
+        store.scan(&selected, |_| {})?;
+        assert_eq!(run(&store, SearchScope::Paths(&scope), "nebula").await?.trace[1].terms[0].term, "beta");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn all_hops_keep_scope() {
         let dir = tempfile::tempdir().unwrap();

@@ -256,7 +256,7 @@ async fn mcp_reuses_api_authentication_search_scope_and_lifecycle() {
     assert_eq!(response.status(), 202);
     let listed = request().json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).send().await.unwrap().json::<Value>().await.unwrap();
     let names = listed["result"]["tools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>();
-    assert_eq!(names, ["search", "folders", "match"]);
+    assert_eq!(names, ["search", "folders", "match", "read", "show-image", "find-files"]);
     assert_eq!(listed["result"]["tools"][1]["inputSchema"]["properties"]["limit"]["maximum"], 1000);
     assert_eq!(listed["result"]["tools"][1]["inputSchema"]["properties"]["offset"]["minimum"], 0);
     let call = |name: &'static str, arguments: Value| async move {
@@ -292,6 +292,179 @@ async fn mcp_reuses_api_authentication_search_scope_and_lifecycle() {
     assert!(client.get(format!("{}/mcp", f.url)).send().await.is_err());
     f.finish().await;
 }
+
+#[tokio::test]
+async fn mcp_read_pages_from_search_results_and_enforces_file_scope() {
+    let f = Fixture::new().await;
+    let path = f.a.join("sub/read.md");
+    let mut body = String::from("paginationneedle 这是首行\r\n");
+    body.extend((2..=125).map(|line| format!("原文第 {line} 行\r\n")));
+    std::fs::write(&path, &body).unwrap();
+    f.service.store.index_file(f.a.to_str().unwrap(), &path, 512).unwrap();
+    let key = scoped_key(&f, json!([f.a.join("sub")])).await;
+    let token = key["key"].as_str().unwrap();
+    let search = mcp_call(&f, token, "search", json!({"query":"paginationneedle","mode":"fast"})).await;
+    let hit = &search["result"]["structuredContent"]["results"][0];
+    assert_eq!(hit["path"], json!(path));
+    assert_eq!(hit["start_line"], 1);
+    let first = mcp_call(&f, token, "read", json!({"path":hit["path"],"start_line":hit["start_line"]})).await;
+    let first = &first["result"]["structuredContent"];
+    assert_eq!((first["start_line"].as_u64(), first["end_line"].as_u64()), (Some(1), Some(120)));
+    assert_eq!(first["total_lines"], 125);
+    assert_eq!(first["next_start_line"], 121);
+    let last = mcp_call(&f, token, "read", json!({"path":hit["path"],"start_line":first["next_start_line"]})).await;
+    let last = &last["result"]["structuredContent"];
+    assert_eq!(last["end_line"], 125);
+    assert!(last["next_start_line"].is_null());
+    assert_eq!(format!("{}{}", first["content"].as_str().unwrap(), last["content"].as_str().unwrap()), body);
+
+    let unindexed = f.a.join("sub/not-indexed.bin");
+    std::fs::write(&unindexed, "unindexed file").unwrap();
+    // Joining ".." onto a canonical Windows path normalizes it before MCP sees it.
+    let traversal = format!("{}{sep}..{sep}one.md", f.a.join("sub").display(), sep = std::path::MAIN_SEPARATOR);
+    assert!(Path::new(&traversal).components().any(|c| c == std::path::Component::ParentDir));
+    for (args, code) in [
+        (json!({"path":f.a.join("one.md")}), "path_not_allowed"),
+        (json!({"path":traversal}), "invalid_request"),
+        (json!({"path":f.a.join("sub")}), "path_not_allowed"),
+        (json!({"path":f.a.join("sub/missing.md")}), "path_not_allowed"),
+        (json!({"path":unindexed}), "invalid_request"),
+        (json!({"path":path,"start_line":0}), "invalid_request"),
+        (json!({"path":path,"start_line":126}), "invalid_request"),
+        (json!({"path":path,"limit":0}), "invalid_request"),
+    ] {
+        let response = mcp_call(&f, token, "read", args.clone()).await;
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        assert_eq!(response["result"]["structuredContent"]["code"], code, "read({args}): {response}");
+    }
+    #[cfg(unix)]
+    {
+        let link = f.a.join("sub/escape.md");
+        std::os::unix::fs::symlink(f.b.join("three.md"), &link).unwrap();
+        let response = mcp_call(&f, token, "read", json!({"path":link})).await;
+        assert_eq!(response["result"]["structuredContent"]["code"], "path_not_allowed");
+    }
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn mcp_find_files_uses_grants_and_can_open_an_unindexed_image() {
+    let f = Fixture::new().await;
+    let sub = f.a.join("sub");
+    let key = scoped_key(&f, json!([sub])).await;
+    let token = key["key"].as_str().unwrap();
+    let nested = sub.join("接线图");
+    std::fs::create_dir(&nested).unwrap();
+    let image = nested.join("接线图.SVG");
+    let before = f.service.store.files().unwrap().len();
+    std::fs::write(&image, "<svg/>").unwrap();
+    std::fs::write(f.b.join("接线图.svg"), "<svg/>").unwrap();
+    std::fs::write(f.a.join("接线图.svg"), "<svg/>").unwrap();
+    std::fs::write(sub.join("接线图-忽略.svg"), "<svg/>").unwrap();
+    std::fs::write(sub.join(".sagignore"), "接线图-忽略.svg\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(f.b.join("接线图.svg"), sub.join("接线图-link.svg")).unwrap();
+    let found = mcp_call(&f, token, "find-files", json!({"query":"接线图"})).await;
+    let page = &found["result"]["structuredContent"];
+    assert_eq!(page["total"], 2, "{found}");
+    assert_eq!(page["results"][0], json!({"name":"接线图","path":nested,"directory":true}));
+    assert_eq!(page["results"][1], json!({"name":"接线图.SVG","path":image,"directory":false}));
+    let opened = mcp_call(&f, token, "show-image", json!({"path":page["results"][1]["path"]})).await;
+    assert_eq!(opened["result"]["content"][0]["data"], "PHN2Zy8+");
+    assert_eq!(f.service.store.files().unwrap().len(), before);
+    let all = f.key("all").await;
+    let scoped = mcp_call(&f, all["key"].as_str().unwrap(), "find-files",
+        json!({"query":".svg","paths":[nested]})).await;
+    assert_eq!(scoped["result"]["structuredContent"]["total"], 1);
+    let denied = mcp_call(&f, token, "find-files", json!({"query":"接线图","paths":[f.b]})).await;
+    assert_eq!(denied["result"]["structuredContent"]["code"], "path_not_allowed");
+    f.service.store.remove_path(&nested).unwrap();
+    let removed = mcp_call(&f, token, "find-files", json!({"query":"接线图"})).await;
+    assert_eq!(removed["result"]["structuredContent"]["total"], 0);
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn mcp_find_files_pages_and_validates_queries() {
+    let f = Fixture::new().await;
+    let key = f.key("all").await;
+    let token = key["key"].as_str().unwrap();
+    for n in 0..21 {
+        std::fs::write(f.b.join(format!("map-{n:02}.zip")), []).unwrap();
+    }
+    let first = mcp_call(&f, token, "find-files", json!({"query":"MAP-"})).await;
+    let page = &first["result"]["structuredContent"];
+    assert_eq!(page["total"], 21);
+    assert_eq!(page["results"].as_array().unwrap().len(), 20);
+    assert_eq!(page["next_page"], 2);
+    let last = mcp_call(&f, token, "find-files", json!({"query":"MAP-", "page":page["next_page"]})).await;
+    let page = &last["result"]["structuredContent"];
+    assert_eq!(page["results"][0]["name"], "map-20.zip");
+    assert!(page["next_page"].is_null());
+    for args in [json!({"query":"  "}), json!({"query":"MAP-", "page":0})] {
+        let invalid = mcp_call(&f, token, "find-files", args).await;
+        assert_eq!(invalid["result"]["structuredContent"]["code"], "invalid_request");
+    }
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn mcp_show_image_reads_unindexed_files_only_within_grants() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let f = Fixture::new().await;
+    let sub = f.a.join("sub");
+    let key = scoped_key(&f, json!([sub])).await;
+    let token = key["key"].as_str().unwrap();
+    let before = f.service.store.files().unwrap().len();
+    let image = image::DynamicImage::new_rgb8(2, 2);
+    for (name, mime) in [
+        ("图.PNG", "image/png"), ("a.jpg", "image/jpeg"), ("b.jpeg", "image/jpeg"),
+        ("c.gif", "image/gif"), ("d.webp", "image/webp"), ("e.bmp", "image/bmp"),
+    ] {
+        let path = sub.join(name);
+        image.save(&path).unwrap();
+        let expected = STANDARD.encode(std::fs::read(&path).unwrap());
+        let response = mcp_call(&f, token, "show-image", json!({"path":path})).await;
+        assert_eq!(response["result"]["content"][0],
+            json!({"type":"image","mimeType":mime,"data":expected}));
+        let response = mcp_call(&f, token, "show-image", json!({"path":name,"format":"base64"})).await;
+        assert_eq!(response["result"]["content"][0], json!({"type":"text","text":expected}));
+    }
+    assert_eq!(f.service.store.files().unwrap().len(), before);
+    let outside = f.b.join("c.gif");
+    std::fs::copy(sub.join("c.gif"), &outside).unwrap();
+    let both = f.key("all images").await;
+    let duplicate = mcp_call(&f, both["key"].as_str().unwrap(), "show-image", json!({"path":"c.gif"})).await;
+    assert_eq!(duplicate["result"]["isError"], false);
+    std::fs::copy(&outside, f.a.join("c.gif")).unwrap();
+    let ambiguous = mcp_call(&f, both["key"].as_str().unwrap(), "show-image", json!({"path":"c.gif"})).await;
+    assert_eq!(ambiguous["result"]["structuredContent"]["code"], "invalid_request");
+    std::fs::write(sub.join("fake.png"), "not an image").unwrap();
+    std::fs::write(sub.join("fake.svg"), "<html>not svg</html>").unwrap();
+    std::fs::write(sub.join(".sagignore"), "a.jpg\n").unwrap();
+    std::fs::File::create(sub.join("big.png")).unwrap().set_len(sag_protocol::photo::MAX_BYTES as u64 + 1).unwrap();
+    for (path, code) in [
+        (outside.clone(), "path_not_allowed"), (f.a.join("c.gif"), "path_not_allowed"),
+        (sub.join("missing.png"), "path_not_allowed"), (sub.join("a.jpg"), "path_not_allowed"),
+        ("../c.gif".into(), "invalid_request"), (sub.join("two.md"), "invalid_request"),
+        (sub.join("fake.png"), "invalid_request"), (sub.join("fake.svg"), "invalid_request"),
+        (sub.join("big.png"), "invalid_request"),
+    ] {
+        let response = mcp_call(&f, token, "show-image", json!({"path":path})).await;
+        assert_eq!(response["result"]["structuredContent"]["code"], code, "{path:?}: {response}");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, sub.join("link.gif")).unwrap();
+        let denied = mcp_call(&f, token, "show-image", json!({"path":"link.gif"})).await;
+        assert_eq!(denied["result"]["structuredContent"]["code"], "path_not_allowed");
+    }
+    f.service.store.remove_path(&sub).unwrap();
+    let removed = mcp_call(&f, both["key"].as_str().unwrap(), "show-image", json!({"path":sub.join("c.gif")})).await;
+    assert_eq!(removed["result"]["structuredContent"]["code"], "path_not_allowed");
+    f.finish().await;
+}
+
 #[tokio::test]
 async fn mcp_folders_paginate_with_next_offset() {
     let f = Fixture::new().await;
@@ -715,6 +888,122 @@ async fn api_access_is_independent_of_cli_access_and_reset_revokes_all_keys() {
 }
 
 #[tokio::test]
+async fn fast_search_uses_desktop_order_for_content_and_name_only_matches() {
+    let f = Fixture::new().await;
+    let key = scoped_key(&f, json!([f.a])).await;
+    let token = key["key"].as_str().unwrap();
+    std::fs::write(f.a.join("deploymarker.md"), "# A\n\ndeploymarker\n\n# B\n\ndeploymarker").unwrap();
+    std::fs::write(f.a.join("deploymarker.png"), []).unwrap();
+    std::fs::create_dir(f.a.join("deploymarker-folder")).unwrap();
+    std::fs::write(f.b.join("deploymarker-secret.zip"), []).unwrap();
+    f.service.store.scan(f.a.to_str().unwrap(), |_| {}).unwrap();
+    let desktop = f.service.store.search_quick_page("deploymarker", &[store::path_text(&f.a).unwrap()], 1, &CancellationToken::new()).unwrap();
+    let expected: Vec<_> = desktop.hits.into_iter().map(|hit| match hit {
+        QuickSearchHit::Candidate(c) => c.path,
+        QuickSearchHit::Entry(e) => e.path,
+    }).collect();
+    assert_eq!(expected.len(), 5);
+    let mut input = json!({"query":"deploymarker","mode":"fast"});
+    let api = f.search(token, input.clone()).await.json::<Value>().await.unwrap();
+    let mcp = mcp_call(&f, token, "search", input.clone()).await;
+    assert_eq!(api["results"], mcp["result"]["structuredContent"]["results"]);
+    let hits = api["results"].as_array().unwrap();
+    assert_eq!(hits.iter().map(|hit| hit["path"].as_str().unwrap()).collect::<Vec<_>>(), expected);
+    assert_eq!(hits[3]["match_type"], "name");
+    assert_eq!(hits[4]["match_type"], "name");
+    input["exclude"] = json!(["*.png", "deploymarker-folder", "*.md"]);
+    assert_eq!(f.search(token, input).await.json::<Value>().await.unwrap()["results"], json!([]));
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn deep_search_limits_files_after_ranking_and_preserves_other_passages() {
+    let f = Fixture::new().await;
+    let key = f.key("caller").await;
+    let token = key["key"].as_str().unwrap();
+    for i in 0..14 {
+        std::fs::write(f.a.join(format!("policy-{i}.md")),
+            format!("# A\n\npolicyquery section one {i}\n\n# B\n\npolicyquery section two {i}")).unwrap();
+    }
+    f.service.store.scan(f.a.to_str().unwrap(), |_| {}).unwrap();
+    let (_arrived, model) = f.model(false).await;
+    let mut input = json!({"query":"policyquery","mode":"deep","limit":1});
+    let api = f.search(token, input.clone()).await.json::<Value>().await.unwrap();
+    assert_eq!(api["results"].as_array().unwrap().len(), 1);
+    assert!(api["results"][0]["additional_matches"].as_array().unwrap().len() >= 1);
+    input["limit"] = json!(14);
+    let mcp = mcp_call(&f, token, "search", input).await;
+    let hits = mcp["result"]["structuredContent"]["results"].as_array().unwrap();
+    assert_eq!(hits.len(), 14);
+    assert_eq!(api["results"][0], hits[0]);
+    let requests = f.model_requests.lock().unwrap().len();
+    assert!(requests > 0);
+    let query = sag_protocol::Query {
+        id: "compare-desktop".into(), kind: "deep_search".into(), question: "policyquery".into(),
+        scope: vec![], references: vec![], model: f.service.store.settings().unwrap().answer.model,
+        conversation_id: None, replace_from: None, page: None, images: vec![],
+    };
+    let app = crate::service::EventSink {
+        owner: "desktop".into(), request_id: None, cancel: CancellationToken::new(), bus: f.service.events.clone(),
+    };
+    let sag_protocol::Output::Query(desktop) = f.service.handle(
+        sag_protocol::Operation::RunQuery { query }, &app,
+    ).await.unwrap() else { panic!("missing desktop search output") };
+    assert_eq!(f.model_requests.lock().unwrap().len(), requests);
+    let ranked: indexmap::IndexSet<_> = desktop.results.iter().map(|c| c.path.as_str()).collect();
+    assert!(ranked.into_iter().eq(hits.iter().map(|r| r["path"].as_str().unwrap())));
+    assert_eq!(hits.iter().map(|r| r["path"].as_str().unwrap()).collect::<std::collections::HashSet<_>>().len(), 14);
+    model.abort();
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn search_keeps_paragraphs_together_before_applying_limit() {
+    let f = Fixture::new().await;
+    let key = scoped_key(&f, json!([f.a])).await;
+    let token = key["key"].as_str().unwrap();
+    let body = "Policy heading\r\n\r\nIssue date\r\n \r\nThe annualleaveanswer is ten days.";
+    std::fs::write(f.a.join("policy.md"), body).unwrap();
+    f.service.store.scan(f.a.to_str().unwrap(), |_| {}).unwrap();
+    let (_arrived, model) = f.model(false).await;
+    for mode in ["fast", "deep"] {
+        let input = json!({"query":"annualleaveanswer","mode":mode,"limit":1});
+        let api = f.search(token, input.clone()).await.json::<Value>().await.unwrap();
+        let mcp = mcp_call(&f, token, "search", input).await;
+        assert_eq!(api["results"], mcp["result"]["structuredContent"]["results"]);
+        assert_eq!(api["results"].as_array().unwrap().len(), 1);
+        let hit = &api["results"][0];
+        assert_eq!(hit["content"], body, "{mode}");
+        assert_eq!(hit["start_line"], 1);
+        assert_eq!(hit["end_line"], 5);
+    }
+    model.abort();
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn search_does_not_join_across_omitted_image_targets() {
+    let f = Fixture::new().await;
+    let key = f.key("caller").await;
+    let body = "gapmarker before\n\n![chart](images/not-indexed.png)\n\ngapmarker after";
+    std::fs::write(f.a.join("figure.md"), body).unwrap();
+    f.service.store.scan(f.a.to_str().unwrap(), |_| {}).unwrap();
+    let response = f.search(key["key"].as_str().unwrap(), json!({"query":"gapmarker","mode":"fast"}))
+        .await.json::<Value>().await.unwrap();
+    let hits = response["results"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    let extra = hits[0]["additional_matches"].as_array().unwrap();
+    assert!(hits[0]["content"].as_str().unwrap().contains("before"));
+    assert!(extra.iter().any(|hit| hit["content"].as_str().unwrap().contains("after")));
+    for hit in hits.iter().chain(extra) {
+        let content = hit["content"].as_str().unwrap();
+        assert!(!content.contains("not-indexed.png"));
+        assert!(body.contains(content));
+    }
+    f.finish().await;
+}
+
+#[tokio::test]
 async fn oversized_source_passages_are_omitted_whole_and_marked_truncated() {
     let f=Fixture::new().await;let key=f.key("caller").await;
     std::fs::write(f.a.join("large.md"),format!("# Large\n\npayloadmarker {}\n","word ".repeat(140_000))).unwrap();
@@ -743,6 +1032,61 @@ async fn mcp_call(f: &Fixture, token: &str, name: &str, arguments: Value) -> Val
         .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
             "params":{"name":name,"arguments":arguments}}))
         .send().await.unwrap().json().await.unwrap()
+}
+
+#[tokio::test]
+async fn cached_search_respects_scope_changes_exclusions_and_removed_files() {
+    let f = Fixture::new().await;
+    let key = f.key("editable").await;
+    let token = key["key"].as_str().unwrap();
+    let input = json!({"query":"deploymarker","mode":"fast"});
+    let search = |body| f.search(token, body);
+    let warm = search(input.clone()).await.json::<Value>().await.unwrap();
+    assert_eq!(warm["results"].as_array().unwrap().len(), 3);
+    let action = serde_json::from_value(json!({"action":"update_key_scope","id":key["id"],
+        "scope":{"type":"folders","paths":[f.a]}})).unwrap();
+    f.service.api.manage(action, &f.service).await.unwrap();
+    assert_eq!(search(json!({"query":"deploymarker","mode":"fast","paths":[f.b]})).await.status(), 403);
+    let scoped = search(input.clone()).await.json::<Value>().await.unwrap();
+    assert_eq!(scoped["results"].as_array().unwrap().len(), 2);
+    let excluded = mcp_call(&f, token, "search", json!({"query":"deploymarker","mode":"fast","exclude":["sub/**"]})).await;
+    let hits = excluded["result"]["structuredContent"]["results"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["path"], json!(f.a.join("one.md")));
+    f.service.store.remove_path(&f.a.join("one.md")).unwrap();
+    let result = mcp_call(&f, token, "search", input).await;
+    let hits = result["result"]["structuredContent"]["results"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["path"], json!(f.a.join("sub/two.md")));
+    f.finish().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cached_ranks_skip_replaced_files_and_refill_without_sending_them_to_scoring() {
+    let f = Fixture::new().await;
+    let key = scoped_key(&f, json!([f.a])).await;
+    let token = key["key"].as_str().unwrap();
+    let input = json!({"query":"deploymarker","mode":"fast","limit":1});
+    let warm = f.search(token, input.clone()).await.json::<Value>().await.unwrap();
+    let first = PathBuf::from(warm["results"][0]["path"].as_str().unwrap());
+    let other = if first == f.a.join("one.md") { f.a.join("sub/two.md") } else { f.a.join("one.md") };
+    // Identical bytes make the hash check pass, so only the path checks can reject it.
+    let outside = f.b.join("replaced.md");
+    std::fs::rename(&first, &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &first).unwrap();
+    let result = mcp_call(&f, token, "search", input).await;
+    assert_eq!(result["result"]["structuredContent"]["results"][0]["path"], json!(other));
+    let (_arrived, model) = f.model(false).await;
+    let deep = f.search(token, json!({"query":"deploymarker","mode":"deep"})).await.json::<Value>().await.unwrap();
+    assert_eq!(deep["results"].as_array().unwrap().len(), 1, "{deep}");
+    assert_eq!(deep["results"][0]["path"], json!(other));
+    let sent = serde_json::to_string(&*f.model_requests.lock().unwrap()).unwrap();
+    let forbidden = if first == f.a.join("one.md") { "release steps" } else { "nested steps" };
+    assert!(!sent.contains(forbidden));
+    assert!(sent.contains("deploymarker"));
+    model.abort();
+    f.finish().await;
 }
 
 #[tokio::test]
@@ -878,8 +1222,16 @@ async fn scoped_search_inherits_external_conversion_access_from_original_directo
             let results = body["result"]["structuredContent"]["results"].as_array().unwrap();
             assert_eq!(results.len(), 1, "{body}");
             assert!(results[0]["content"].as_str().unwrap().contains("convertedgrantneedle"));
+            let read = mcp_call(&f, key["key"].as_str().unwrap(), "read", json!({
+                "path":results[0]["path"], "start_line":results[0]["start_line"]
+            })).await;
+            let page = &read["result"]["structuredContent"];
+            assert_eq!(page["source_path"], json!(f.a.join("sub/scan.rtf")), "{read}");
+            assert!(page["content"].as_str().unwrap().contains("convertedgrantneedle"));
         }
     }
+    let denied = mcp_call(&f, key["key"].as_str().unwrap(), "read", json!({"path":f.b.join("scan.rtf")})).await;
+    assert_eq!(denied["result"]["structuredContent"]["code"], "path_not_allowed");
     model.abort();
     f.finish().await;
 }
@@ -1117,4 +1469,209 @@ async fn web_can_exclude_and_restore_one_file() {
         json!([]),
     );
     fixture.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn web_uses_host_mcp_bindings_and_approves_only_in_the_requesting_tab() {
+    assert_web_mcp_access(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn web_anonymous_can_use_but_not_configure_host_mcp() {
+    assert_web_mcp_access(true).await;
+}
+
+async fn assert_web_mcp_access(anonymous: bool) {
+    use crate::service::tests::{model_server, query};
+    use sag_protocol::{Operation, ServiceEvent};
+
+    let f = Fixture::new().await;
+    {
+        let mut config = f.service.api.config.lock().unwrap();
+        config.web_code = Some("verified".into());
+        config.web_allow_anonymous = anonymous;
+    }
+    let (url, model) = model_server(true, Default::default(), Default::default()).await;
+    let mut settings = f.service.store.settings().unwrap();
+    settings.answer.url = url;
+    settings.answer.model = "test".into();
+    settings.answer.models = vec!["test".into()];
+    let server = crate::mcp::tests::local_server();
+    let profile = settings.model_profiles.entry("test".into()).or_default();
+    profile.sag2_enabled = false;
+    profile.mcp_servers = vec![server.id.clone()];
+    profile.mcp_tools.insert(server.id.clone(), vec!["echo".into()]);
+    settings.mcp_servers = vec![server.clone()];
+    f.service.store.save_settings(&settings).unwrap();
+    crate::models::save_secret(&f.service.data_dir, "answer", "test-key").unwrap();
+
+    let tab = uuid::Uuid::new_v4();
+    let client = reqwest::Client::new();
+    let post = |tab: uuid::Uuid, op: Operation| {
+        let request = client.post(format!("{}/web/operation", f.url))
+            .header("x-sag-tab", tab.to_string()).json(&op);
+        if anonymous { request } else { request.bearer_auth("verified") }
+    };
+    let mut visible: sag_protocol::types::Settings = post(tab, Operation::GetSettings)
+        .send().await.unwrap().json().await.unwrap();
+    assert!(visible.mcp_servers.is_empty());
+    assert!(visible.model_profiles["test"].mcp_servers.is_empty());
+    assert!(visible.model_profiles["test"].mcp_tools.is_empty());
+    visible.model_profiles.clear();
+    visible.mcp_servers = vec![server.clone()];
+    visible.mcp_servers[0].require_confirmation = false;
+    let save = post(tab, Operation::SaveSettings {
+        settings: visible, answer_key: String::new(), jev_key: String::new(),
+        mineru_key: String::new(), mcp_credentials: None,
+    }).send().await.unwrap();
+    assert_eq!(save.status(), if anonymous { 403 } else { 200 });
+    let saved = f.service.store.settings().unwrap();
+    assert!(saved.mcp_servers[0].require_confirmation);
+    assert_eq!(saved.model_profiles["test"].mcp_tools[&server.id], ["echo"]);
+    assert!(post(tab, Operation::TestMcp { server, credentials: None })
+        .send().await.unwrap().status().is_client_error());
+
+    let mut events = f.service.events.subscribe();
+    let ask = post(tab, Operation::RunQuery { query: query("web-mcp") });
+    let answer = tokio::spawn(ask.send());
+    let approval = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (owner, envelope) = events.recv().await.unwrap();
+            if let ServiceEvent::ToolApproval(request) = envelope.event {
+                assert_eq!(owner, Some(format!("web:{tab}")));
+                break request;
+            }
+        }
+    }).await.unwrap();
+    assert_eq!(approval.tool_name, "echo");
+    assert!(post(tab, Operation::AlwaysAllowTool { id: approval.id.clone() })
+        .send().await.unwrap().status().is_client_error());
+    assert!(f.service.store.settings().unwrap().mcp_servers[0].require_confirmation);
+    let approve = || Operation::ResolveToolApproval { id: approval.id.clone(), allow: true };
+    assert!(post(uuid::Uuid::new_v4(), approve()).send().await.unwrap().status().is_client_error());
+    post(tab, approve()).send().await.unwrap().error_for_status().unwrap();
+    let result: Value = answer.await.unwrap().unwrap().error_for_status().unwrap().json().await.unwrap();
+    let call = &result["conversation"]["messages"][0]["tool_calls"][0];
+    assert_eq!(call["denied"], false);
+    assert!(call["result"].to_string().contains("hello"), "{call}");
+    model.abort();
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn web_anonymous_cannot_administer_or_grant_access() {
+    let f = Fixture::new().await;
+    {
+        let mut config = f.service.api.config.lock().unwrap();
+        config.web_code = Some("host-only".into());
+        config.web_allow_anonymous = true;
+    }
+    let client = reqwest::Client::new();
+    let post = |body: Value| client.post(format!("{}/web/operation", f.url))
+        .header("x-sag-tab", uuid::Uuid::new_v4().to_string()).json(&body);
+    let codes = [
+        json!({"action":"web_set_access_code","required":true}),
+        json!({"action":"web_code"}),
+        json!({"action":"web_rotate_code"}),
+        json!({"action":"web_set_access_code","required":false}),
+    ];
+    for action in &codes {
+        let result = post(json!({"operation":"api","args":{"action":action}})).send().await.unwrap();
+        assert_eq!(result.status(), 403);
+    }
+    for input in [
+        json!({"operation":"api","args":{"action":{"action":"create_key","name":"visitor"}}}),
+        json!({"operation":"api","args":{"action":{"action":"list_keys"}}}),
+        json!({"operation":"remove_all_roots"}),
+        json!({"operation":"clear_all_data"}),
+        json!({"theme":"light","language":"en","editor_size":16,"start_page":"ask","model_profiles":{}}),
+        json!({"operation":"cleanup_web","args":{"path":f.a,"action":"delete_folder"}}),
+    ] {
+        assert_eq!(post(input).send().await.unwrap().status(), 403);
+    }
+    assert_eq!(post(json!({"operation":"list_roots"})).send().await.unwrap().status(), 200);
+    assert_eq!(post(json!({"operation":"create_web_folder","args":{"name":"inbox"}})).send().await.unwrap().status(), 200);
+    assert!(f.service.api.config.lock().unwrap().web_allow_anonymous);
+    f.service.api.config.lock().unwrap().web_allow_anonymous = false;
+    for action in codes {
+        let result = post(json!({"operation":"api","args":{"action":action}}))
+            .bearer_auth("host-only").send().await.unwrap();
+        assert!(result.status().is_client_error());
+    }
+    assert_eq!(f.service.api.web_code().unwrap(), "host-only");
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn web_cleanup_respects_grants_and_allows_same_name_reimport() {
+    let f = Fixture::new().await;
+    {
+        let mut config = f.service.api.config.lock().unwrap();
+        config.web_code = Some("verified".into());
+        config.web_allow_anonymous = false;
+    }
+    let library = f.service.data_dir.canonicalize().unwrap().join("web-library");
+    let root = library.join("webdocs");
+    let sub = root.join("inbox");
+    let file = sub.join("document.md");
+    let other = root.join("keep.md");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(&file, "# Sample\n\nwebcleanupneedle searchable body\n").unwrap();
+    std::fs::write(&other, "# keep").unwrap();
+    let store = &f.service.store;
+    store.add_root(&root).unwrap();
+    store.scan(root.to_str().unwrap(), |_| {}).unwrap();
+    let key = f.key("cleaner").await;
+    let token = key["key"].as_str().unwrap();
+    let client = reqwest::Client::new();
+    let api = |path: &Path, action: &str| client.post(format!("{}/v1/files/cleanup", f.url))
+        .bearer_auth(token).json(&json!({"path":path,"action":action}));
+    let web = |path: &Path, action: &str| client.post(format!("{}/web/operation", f.url))
+        .header("x-sag-tab", uuid::Uuid::new_v4().to_string()).bearer_auth("verified")
+        .json(&json!({"operation":"cleanup_web","args":{"path":path,"action":action}}));
+    assert_eq!(api(&file, "delete_file").send().await.unwrap().status(), 403);
+    f.service.api.manage(ApiAction::UpdateKeyScope {
+        id: key["id"].as_str().unwrap().to_owned(),
+        scope: sag_protocol::ApiScope::Folders { paths: vec![sub.to_str().unwrap().to_string()] },
+        allow_delete: true,
+    }, &f.service).await.unwrap();
+    assert_eq!(api(&other, "delete_file").send().await.unwrap().status(), 403);
+    assert_eq!(api(&root, "clear_folder").send().await.unwrap().status(), 403);
+    assert_eq!(web(&f.a, "delete_folder").send().await.unwrap().status(), 400);
+    assert_eq!(web(&library, "clear_folder").send().await.unwrap().status(), 400);
+    assert_eq!(web(&sub, "delete_file").send().await.unwrap().status(), 400);
+    #[cfg(unix)] {
+        std::os::unix::fs::symlink(&f.a, sub.join("link")).unwrap();
+        assert_eq!(web(&sub.join("link/one.md"), "delete_file").send().await.unwrap().status(), 400);
+        assert_eq!(web(&sub.join("link"), "delete_folder").send().await.unwrap().status(), 400);
+    }
+    let query = json!({"query":"webcleanupneedle","mode":"fast"});
+    let before = f.search(token, query.clone()).await.json::<Value>().await.unwrap();
+    assert_eq!(before["results"][0]["path"], json!(file), "{before}");
+    assert_eq!(api(&file, "delete_file").send().await.unwrap().status(), 200);
+    assert!(!file.exists() && !store.is_excluded(&file).unwrap());
+    assert_eq!(f.search(token, query.clone()).await.json::<Value>().await.unwrap()["results"], json!([]));
+    let upload = client.post(format!("{}/web/upload", f.url)).bearer_auth("verified")
+        .header("x-sag-tab", uuid::Uuid::new_v4().to_string()).header("content-type","application/octet-stream")
+        .query(&[("folder",sub.to_str().unwrap()),("path","document.md")]).body("# Reimported\n\nwebcleanupneedle second version\n")
+        .send().await.unwrap();
+    assert_eq!(upload.status(), 201);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !store.files().unwrap().iter().any(|entry| Path::new(&entry.path) == file) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.unwrap();
+    let reimported = f.search(token, query).await.json::<Value>().await.unwrap();
+    assert_eq!(reimported["results"][0]["path"], json!(file), "{reimported}");
+    assert_eq!(api(&sub, "clear_folder").send().await.unwrap().status(), 200);
+    assert!(sub.is_dir() && !file.exists() && other.exists() && f.a.join("one.md").exists());
+    assert_eq!(web(&sub, "delete_folder").send().await.unwrap().status(), 200);
+    assert!(!sub.exists() && other.exists());
+    assert_eq!(web(&root, "clear_folder").send().await.unwrap().status(), 200);
+    assert!(root.is_dir() && !other.exists());
+    assert!(store.authorize(&root).is_ok());
+    assert_eq!(web(&root, "delete_folder").send().await.unwrap().status(), 200);
+    assert!(!root.exists() && library.is_dir());
+    assert_eq!(store.roots().unwrap().len(), 2);
+    f.finish().await;
 }

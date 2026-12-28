@@ -32,12 +32,14 @@ beforeEach(()=>{
 afterEach(async()=>{await unmount(app);document.body.innerHTML='';localStorage.clear();vi.clearAllMocks();});
 async function start(){
  app=mount(App,{target:document.body});
- await vi.waitFor(()=>expect(document.querySelector('.sidebar .tree-toggle')).not.toBeNull());
- document.querySelector<HTMLButtonElement>('.sidebar .tree-toggle')!.click();
- await vi.waitFor(()=>expect(document.querySelector('.sidebar .tree-name[title="/notes/项目说明.md"]')).not.toBeNull());
+ await vi.waitFor(()=>expect(document.querySelector('.sidebar .tree-name[title="/notes"]')).not.toBeNull());
 }
 async function openDocument(name='项目说明.md'){
- document.querySelector<HTMLButtonElement>(`.sidebar .tree-name[title="/notes/${name}"]`)!.click();
+ document.querySelector<HTMLButtonElement>('.sidebar .tree-name[title="/notes"]')!.click();
+ await vi.waitFor(()=>expect(document.querySelector('.document-question-toggle')).toBeNull());
+ const row=`.simple-file-row[title="/notes/${name}"]`;
+ await vi.waitFor(()=>expect(document.querySelector(row)).not.toBeNull());
+ document.querySelector<HTMLButtonElement>(row)!.click();
  await vi.waitFor(()=>expect(document.querySelector('.document-question-toggle')).not.toBeNull());
 }
 async function expand(){document.querySelector<HTMLButtonElement>('.document-question-toggle')!.click();await tick();}
@@ -59,6 +61,7 @@ it('展开文档问答并聚焦输入框，空问题不能发送，收起后保�
  await typeQuestion('  ');expect(document.querySelector<HTMLButtonElement>('.document-question [type="submit"]')!.disabled).toBe(true);
  await typeQuestion();input.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await tick();
  expect(document.querySelector('.document-question-form')).toBeNull();
+ await vi.waitFor(()=>expect(document.activeElement).toBe(document.querySelector('.document-question-toggle')));
  await expand();expect(document.querySelector<HTMLInputElement>('.document-question input')!.value).toBe('这份文档的重点是什么？');
  expect(invoke.mock.calls.some(([command])=>command==='run_query')).toBe(false);
 });
@@ -112,7 +115,7 @@ it('存在未保存修改时取消离开，保留文档和问题；保存后才�
 });
 it('新文档先选择名称和保存位置，再引用真实文件路径',async()=>{
  await start();document.querySelector<HTMLButtonElement>('.workspace-switch [title="文件"]')!.click();
- await vi.waitFor(()=>expect(document.querySelector('.library-folder-action')).not.toBeNull());document.querySelector<HTMLButtonElement>('.library-folder-action')!.click();
+ await vi.waitFor(()=>expect(document.querySelector('.new-document-action')).not.toBeNull());document.querySelector<HTMLButtonElement>('.new-document-action')!.click();
  await vi.waitFor(()=>expect(document.querySelector('.document-question-toggle')).not.toBeNull());await expand();await typeQuestion();submit();
  await vi.waitFor(()=>expect(document.querySelector('.new-document-dialog')).not.toBeNull());
  const name=document.querySelector<HTMLInputElement>('.new-document-dialog [aria-label="文件名"]')!;name.value='新项目说明.md';name.dispatchEvent(new Event('input',{bubbles:true}));await tick();

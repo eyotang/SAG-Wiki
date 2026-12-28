@@ -26,6 +26,18 @@
 .settings-window .setting-row strong{font-size:var(--text-ui);font-weight:500;line-height:1.5}
 .settings-window .setting-row p{font-size:var(--text-caption);line-height:1.6;margin:3px 0 0;color:var(--color-secondary)}
 .settings-window .setting-row .ui-select,.settings-window .setting-row input[type=number]{width:112px;min-width:112px;min-height:31px;padding:5px 9px;border-radius:6px;font-size:var(--text-ui);background:var(--color-panel);border:1px solid var(--color-rule);font-variant-numeric:tabular-nums}
+.settings-window .tab-row{flex-wrap:wrap;gap:6px 18px}
+.settings-window .tab-options{display:flex;flex-wrap:wrap;gap:4px 12px}
+.settings-window .tab-option{position:relative;display:flex;align-items:center;user-select:none}
+.settings-window .tab-grip{display:grid;place-items:center;width:22px;height:30px;padding:0;border:0;border-radius:5px;background:transparent;color:var(--color-secondary);cursor:grab;touch-action:none}
+.settings-window .tab-grip::before{content:"";width:10px;height:15px;background:radial-gradient(circle,currentColor 1px,transparent 1.35px) 0 0/5px 5px}
+.settings-window .tab-grip:hover{background:var(--color-hover);color:var(--color-ink)}
+.settings-window .tab-option.dragging{z-index:1;opacity:.8;background:var(--color-paper);border-radius:5px;box-shadow:0 2px 8px var(--color-control-shadow)}
+.settings-window .dragging .tab-grip{cursor:grabbing}
+.settings-window .tab-option:is(.insert-before,.insert-after)::after{content:"";position:absolute;left:-7px;width:2px;height:22px;border-radius:1px;background:var(--color-ink)}
+.settings-window .tab-option.insert-after::after{left:auto;right:-7px}
+.settings-window .tab-options label{display:inline-flex;align-items:center;gap:6px;min-height:30px;font-size:var(--text-ui);cursor:pointer}
+.settings-window .tab-options label:has(:disabled){cursor:default}
 .settings-window .setting-row .start-page-select{width:max-content;max-width:50%}
 .settings-window .setting-row .summary-model-select{width:min(52%,240px);min-width:0}
 .settings-window .summary-model-select span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -58,6 +70,10 @@
 .settings-window .settings-inline-field{padding:15px 0 0;margin-top:15px;border-top:1px solid var(--color-rule)}
 .settings-window .settings-help{font-size:var(--text-caption);line-height:1.6;color:var(--color-secondary);margin:0}
 .settings-window .settings-section-actions{display:flex;justify-content:flex-end}
+.settings-window .cost-settings{margin:18px 0 0}
+.settings-window .cost-settings details{scroll-margin-bottom:24px;padding:10px 17px;font-size:var(--text-caption);line-height:1.6;color:var(--color-secondary)}
+.settings-window .cost-settings summary{cursor:pointer;width:fit-content;color:var(--color-ink)}
+.settings-window .cost-settings details p{margin:7px 0 0}
 .settings-window .settings-limits{font-size:var(--text-caption);line-height:1.6;color:var(--color-secondary);margin-top:21px;padding-top:16px;border-top:1px solid var(--color-rule)}
 .settings-window .settings-limits summary{cursor:pointer;font-size:var(--text-ui);color:var(--color-ink)}
 .settings-window .settings-limits p{margin-top:8px}
@@ -118,12 +134,17 @@
 .settings-window .conversion-storage .conversion-directory{overflow-wrap:anywhere}
 .settings-window .conversion-storage>p{margin:0;padding:14px 17px}
 .settings-window .parser-setting{flex-wrap:wrap}
-.settings-window .parser-setting>div:first-child{min-width:0;flex:1 1 240px}
+.settings-window .parser-setting>div:first-child{min-width:0;flex:1 1 180px}
 .settings-window .parser-actions{display:flex;align-items:center;gap:8px;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end;max-width:100%}
 .settings-window .parser-actions>button{white-space:nowrap}
 .settings-window .parser-actions>.ui-select{width:clamp(110px,20vw,210px);min-width:0}
 .settings-window .parser-actions>.ui-select>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.settings-window .photo-vision-setting{align-items:flex-start}
+.settings-window .photo-vision-setting{flex-wrap:wrap;gap:7px 12px}
+.settings-window .photo-vision-setting p{flex-basis:100%}
+.settings-window .photo-modes{display:flex;max-width:100%;border-radius:8px;padding:3px;background:var(--color-selected)}
+.settings-window .photo-modes button{padding:5px 12px;border-radius:6px;min-width:0;font-size:var(--text-ui);line-height:1.5;color:var(--color-secondary);overflow-wrap:anywhere}
+.settings-window .photo-modes button[aria-pressed=true]{color:var(--color-ink);font-weight:500;background:var(--color-paper);box-shadow:0 1px 3px #0001}
+@media(max-width:520px){.settings-window .photo-modes button{padding:6px}}
 .settings-window .photo-vision-model>div:first-child{flex:0 0 auto}
 .settings-window .photo-vision-model .parser-actions{flex:1 1 auto}
 .mineru-config-dialog,.vision-config-dialog{width:min(540px,calc(100vw - 32px));max-height:calc(100dvh - 48px);display:flex;flex-direction:column;overflow:hidden}
@@ -205,6 +226,8 @@
 .clear-conversations-button,.remove-roots-button{color:var(--color-danger);border:1px solid currentColor;padding:8px 12px;border-radius:7px;flex-shrink:0}
 
 :is(.settings-window,.vision-config-dialog) .key-field-label{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.settings-window .jev-full-url{display:inline-flex;align-items:center;gap:6px;font-size:var(--text-caption);font-weight:400;cursor:pointer}
+.settings-window .jev-full-url input{width:14px;height:14px;margin:0;accent-color:var(--color-ink);cursor:pointer}
 :is(.settings-window,.vision-config-dialog) .settings-key-link{color:var(--color-accent);font-size:var(--text-caption);text-decoration:underline;text-underline-offset:3px}
 
 .settings-window .model-settings-card[data-model=answer]{background:#fffcf9;border-color:#e8e3de}
@@ -291,6 +314,8 @@
   }
   .settings-window .setting-row { gap: 12px; min-height: 72px; padding: 13px 14px; }
   .settings-window .setting-row strong { font-size: 15px; }
+  .settings-window .tab-options { column-gap: 12px; }
+  .settings-window .tab-options label { min-height: 36px; gap: 5px; }
   .settings-window .setting-row p { font-size: 13px; line-height: 1.55; }
   .settings-window .setting-row .ui-select { min-height: 44px; font-size: 14px; }
   .settings-window .setting-value { font-size: 13px; }

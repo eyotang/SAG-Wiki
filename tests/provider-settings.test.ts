@@ -180,6 +180,28 @@ it('切换到 OpenAI 决策模型后使用官方接口和新密钥',async()=>{
  await save();expect(onSave.mock.calls[0][0].jev).toMatchObject(model);
  expect(onSave.mock.calls[0][0].answer).toEqual(value.answer);
 });
+it('自定义 Jev 完整接口地址用于测试和保存，切回预设时恢复自动补全',async()=>{
+ const onSave=await setup();
+ const toggle=()=>card('jev').querySelector<HTMLInputElement>('.jev-full-url input');
+ expect(toggle()).toBeNull();
+ await choose('jev','custom');
+ const url='https://gateway.example/v1/piccolo?route=local';
+ await input(address('jev'),url);
+ expect(toggle()?.checked).toBe(false);
+ toggle()!.click();await tick();
+ api.mockResolvedValue('连接成功');
+ card('jev').querySelector<HTMLButtonElement>('.settings-model-test')!.click();
+ await vi.waitFor(()=>expect(api).toHaveBeenCalledWith('test_model',expect.objectContaining({kind:'jev',config:expect.objectContaining({url,use_full_url:true})})));
+ await save();
+ const saved=structuredClone(onSave.mock.calls[0][0]);
+ expect(saved.jev).toMatchObject({url,use_full_url:true});
+ await unmount(app!);app=undefined;document.body.innerHTML='';
+ const savePreset=await setup(saved);
+ expect(toggle()?.checked).toBe(true);
+ await choose('jev','zleap');
+ expect(toggle()).toBeNull();
+ await save();expect(savePreset.mock.calls[0][0].jev.use_full_url).toBe(false);
+});
 it('Jev 自定义地址用于测试连接，保存后重新打开仍显示该地址',async()=>{
  const onSave=await setup();await choose('jev','custom');
  await input(address('jev'),'https://scorer.example/v1/decisions');
@@ -344,4 +366,25 @@ it('决策供应商切换同步默认模型，其他供应商清空，允许手�
  await save();expect(onSave).toHaveBeenCalledTimes(1);
  expect(onSave.mock.calls[0][0].jev.model).toBe('my-decision-model');
  expect(onSave.mock.calls[0][0].answer.model).toBe(value.answer.model);
+});
+
+it.each([false,true])('图片解析兼容旧开关 %s，组合模式保留模型并跟随解析器',async enabled=>{
+ api.mockImplementation(async command=>command==='runtime_schema'?JSON.stringify({defaults:{},fields:[]}):[]);
+ const mineru={enabled:true,provider:'official' as const,has_key:true,request_timeout_secs:60,task_timeout_secs:1800,poll_interval_secs:2,concurrency:2,model_version:'vlm' as const,ocr:true,table:true,formula:true};
+ const onSave=await setup({...value,mineru,document_parser:'mineru',photo_vision:enabled,document_parser_model:enabled?'second':''},'files');
+ const modes=()=>[...document.querySelectorAll<HTMLButtonElement>('.photo-modes button')];
+ expect(modes().map(b=>b.textContent?.trim())).toEqual(['仅 MinerU','仅模型','MinerU + 模型']);
+ expect(modes()[enabled?1:0].getAttribute('aria-pressed')).toBe('true');
+ modes()[2].click();await tick();
+ expect(document.querySelector('[aria-label="图片描述模型"]')?.textContent).toContain(enabled?'second':'first');
+ modes()[0].click();await tick();
+ expect(document.querySelector('.photo-vision-model')).toBeNull();
+ modes()[2].click();await tick();
+ document.querySelector<HTMLButtonElement>('[aria-label="优先解析方式"]')!.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true}));
+ await vi.waitFor(()=>expect(document.querySelector('[role=option][data-value=docling]')).not.toBeNull());
+ document.querySelector('[role=option][data-value=docling]')!.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,pointerType:'mouse'}));
+ await tick();
+ expect(modes()[2].textContent).toContain('Docling + 模型');
+ await save();
+ expect(onSave.mock.calls[0][0]).toMatchObject({document_parser:'docling',photo_vision:true,photo_with_parser:true,document_parser_model:enabled?'second':'first'});
 });

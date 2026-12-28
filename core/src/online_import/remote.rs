@@ -7,7 +7,6 @@ use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     fmt,
-    net::IpAddr,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -60,46 +59,8 @@ pub(super) struct Content {
     pub assets: Vec<(String, Vec<u8>)>,
 }
 
-pub(super) fn public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            let [first, second, third, _] = ip.octets();
-            !(ip.is_private()
-                || ip.is_loopback()
-                || ip.is_link_local()
-                || ip.is_broadcast()
-                || ip.is_documentation()
-                || ip.is_multicast()
-                || first == 0
-                || first >= 224
-                || (first == 100 && (64..=127).contains(&second))
-                || (first == 192 && second == 0 && third == 0)
-                || (first == 198 && (18..=19).contains(&second)))
-        }
-        IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or_else(
-            || {
-                ip.segments()[0] & 0xe000 == 0x2000
-                    && !(ip.segments()[0] == 0x2001 && ip.segments()[1] == 0xdb8)
-            },
-            |ip| public_ip(ip.into()),
-        ),
-    }
-}
-
-struct PublicDns;
-impl reqwest::dns::Resolve for PublicDns {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        Box::pin(async move {
-            let addresses = tokio::net::lookup_host((name.as_str(), 0))
-                .await?
-                .collect::<Vec<_>>();
-            if addresses.is_empty() || !addresses.iter().all(|address| public_ip(address.ip())) {
-                return Err(std::io::Error::other("数据源地址必须可公开访问").into());
-            }
-            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
-        })
-    }
-}
+pub(super) use sag_client::public_http::public_ip;
+use sag_client::public_http::PublicDns;
 
 fn public_url(address: &str) -> Result<Url> {
     let url = Url::parse(address).context("请输入有效的订阅地址")?;
@@ -116,7 +77,7 @@ fn public_url(address: &str) -> Result<Url> {
     Ok(url)
 }
 
-pub(super) fn client() -> Result<Client> {
+pub(crate) fn client() -> Result<Client> {
     Ok(Client::builder()
         .no_proxy()
         .dns_resolver(Arc::new(PublicDns))
@@ -307,7 +268,7 @@ async fn bytes(response: Response, limit: usize) -> Result<Vec<u8>> {
     bounded_body(response, limit).await
 }
 
-pub(super) async fn bounded_body(response: Response, limit: usize) -> Result<Vec<u8>> {
+pub(crate) async fn bounded_body(response: Response, limit: usize) -> Result<Vec<u8>> {
     ensure!(
         response.content_length().unwrap_or(0) <= limit as u64,
         "远端文件超过大小上限"
@@ -322,12 +283,16 @@ pub(super) async fn bounded_body(response: Response, limit: usize) -> Result<Vec
     Ok(body)
 }
 
-async fn download(client: &Client, mut url: Url, limit: usize) -> Result<Vec<u8>> {
+async fn download(client: &Client, url: Url, limit: usize) -> Result<Vec<u8>> {
+    bytes(public_response(client, url).await?, limit).await
+}
+
+pub(crate) async fn public_response(client: &Client, mut url: Url) -> Result<Response> {
     for _ in 0..=5 {
         url = public_url(url.as_str())?;
         let response = request(client.get(url.clone()), None).await?;
         if !response.status().is_redirection() {
-            return bytes(response, limit).await;
+            return Ok(response);
         }
         let location = response
             .headers()
@@ -386,17 +351,28 @@ fn normalized_markdown(text: &str) -> String {
 
 fn feed_markdown(html: &str, address: &str) -> String {
     let base = Url::parse(address).ok();
-    fn render(element: scraper::ElementRef<'_>, base: Option<&Url>, depth: usize) -> String {
+    html_markdown(scraper::Html::parse_fragment(html).root_element(), base.as_ref(), false)
+}
+
+pub(crate) fn html_markdown(root: scraper::ElementRef<'_>, base: Option<&Url>, article: bool) -> String {
+    fn render(element: scraper::ElementRef<'_>, base: Option<&Url>, depth: usize, article: bool) -> String {
         let tag = element.value().name();
+        if article && (element.attr("hidden").is_some() || element.attr("aria-hidden")==Some("true") || matches!(tag, "nav" | "footer" | "form" | "noscript" | "svg" | "button")) {
+            return String::new();
+        }
         if depth > 100 || matches!(tag, "script" | "style" | "template" | "iframe" | "object") {
             return String::new();
         }
         let mut text = String::new();
         for child in element.children() {
             if let Some(element) = scraper::ElementRef::wrap(child) {
-                text.push_str(&render(element, base, depth + 1));
+                text.push_str(&render(element, base, depth + 1, article));
             } else if let Some(value) = child.value().as_text() {
-                text.push_str(value);
+                if article && tag != "pre" && value.trim().is_empty() {
+                    text.push(' ');
+                } else {
+                    text.push_str(value);
+                }
             }
         }
         match tag {
@@ -412,17 +388,25 @@ fn feed_markdown(html: &str, address: &str) -> String {
             "p" | "div" | "ul" | "ol" | "section" => format!("\n\n{}\n\n", text.trim()),
             "pre" => format!("\n\n````\n{}\n````\n\n", text.trim()),
             "br" => "\n".into(),
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" if article => {
+                format!("\n\n{} {}\n\n", "#".repeat((tag.as_bytes()[1] - b'0') as usize), text.trim())
+            }
+            "tr" if article => format!("{}\n", text.trim()),
+            "td" | "th" if article => format!("{}  ", text.trim()),
+            "img" if article => {
+                let alt = element.attr("alt").unwrap_or("").replace(['[', ']'], "");
+                let src = ["data-src", "data-original", "src"].into_iter()
+                    .filter_map(|key| element.attr(key)).find(|s| !s.is_empty());
+                match src {
+                    Some(src) if !src.contains(['<', '>', '\n', '\r']) => format!("![{alt}](<{src}>)"),
+                    _ => alt,
+                }
+            }
             "img" => element.attr("alt").unwrap_or("").into(),
             _ => text,
         }
     }
-    render(
-        scraper::Html::parse_fragment(html).root_element(),
-        base.as_ref(),
-        0,
-    )
-    .trim()
-    .into()
+    render(root, base, 0, article).trim().into()
 }
 
 fn title_notion(page: &Value) -> String {

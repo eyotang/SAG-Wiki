@@ -434,7 +434,10 @@ impl CliService {
                 if changed && !self.access().enabled {
                     bail!("CLI 接入未启用，请运行 sag config --enable，或在桌面设置中启用")
                 }
-                if let Some(url) = url { settings.jev.url = url; }
+                if let Some(url) = url {
+                    if url != settings.jev.url { settings.jev.use_full_url = false; }
+                    settings.jev.url = url;
+                }
                 if let Some(model) = model { settings.jev.model = model; }
                 if let Some(auth_mode) = auth_mode { settings.jev.auth_mode = auth_mode; }
                 if changed {
@@ -508,7 +511,10 @@ impl CliService {
                 }
                 let added_root = (self.add_root)(&request.path)?;
                 let root = loop {
-                    let root=self.store.roots()?.into_iter().find(|item|item.path==added_root).context("目录已从知识库移除，请重新添加")?;
+                    // A concurrent parent add can absorb this root before the status check.
+                    let root = self.store.roots()?.into_iter()
+                        .find(|item| Path::new(&added_root).starts_with(&item.path))
+                        .context("目录已从知识库移除，请重新添加")?;
                     if self._instance.is_some() || root.status=="ready" || root.error.is_some(){break root;}
                     tokio::select!{_=cancel.cancelled()=>bail!("添加操作已取消，后台索引继续执行"),_=tokio::time::sleep(Duration::from_millis(20))=>{}}
                 };
@@ -516,6 +522,29 @@ impl CliService {
                     if let Some(error) = root.error { bail!("目录已添加，但索引未完成：{error}") }
                 }
                 Ok(Response::Added(AddOutput { path: store::path_text(&path)?, index_status: root.status, cli_authorized: true }))
+            }
+            Command::Find { query, paths, page } => {
+                if query.trim().is_empty() || query.chars().count() > 2000 || page == 0 {
+                    bail!("名称需为 1–2000 个字符，页码从 1 开始")
+                }
+                let selected = self.authorized_all(&request.path, &paths)?;
+                let scope: Vec<_> = selected.into_iter().flat_map(|(_, roots)| roots).collect();
+                let store = self.store.clone();
+                let output = tokio::task::spawn_blocking(move || {
+                    store.search_entries(&query, &scope, page, &cancel)
+                }).await??;
+                self.authorized_all(&request.path, &paths)?;
+                Ok(Response::Found(output))
+            }
+            Command::Read { start_line, limit } => {
+                self.ensure_enabled()?;
+                let store = self.store.clone();
+                let page = tokio::task::spawn_blocking(move || {
+                    let path = store.document_path(&request.path)?;
+                    store.read_indexed_lines(&path, start_line, limit, &cancel)
+                }).await??;
+                self.ensure_enabled()?;
+                Ok(Response::Read(page))
             }
             Command::Match(requested) => {
                 if requested.max_results.is_some_and(|n| !(1..=10_000).contains(&n)) || !(1..=86400).contains(&requested.timeout)
@@ -528,9 +557,10 @@ impl CliService {
                 self.release_preparation()?;
                 let (bases, scopes): (Vec<_>, Vec<_>) = selected.into_iter().unzip();
                 let tools = SagTools {
+                    created_files: None,
                     store: self.store.clone(), http: self.model_http.clone(), data_dir: self.data.clone(),
                     settings: self.store.settings()?, scope: scopes.concat(), references: vec![],
-                    enabled: vec![], cancel: cancel.clone(), progress: Arc::new(|_, _| {}),
+                    enabled: vec![], cancel: cancel.clone(), progress: Arc::new(|_, _, _| {}),
                 };
                 let timeout = requested.timeout;
                 let task = tokio::task::spawn_blocking(move || crate::cli_match::run(tools, bases, requested));
@@ -613,6 +643,7 @@ impl CliService {
                             settings.retrieval.max_hops = hops;
                         }
                         let tools = SagTools {
+                            created_files: None,
                             store: self.store.clone(),
                             http: self.model_http.clone(),
                             data_dir: self.data.clone(),
@@ -621,7 +652,7 @@ impl CliService {
                             references: vec![],
                             enabled: vec!["search".into()],
                             cancel,
-                            progress: Arc::new(|_, _| {}),
+                            progress: Arc::new(|_, _, _| {}),
                         };
                         let arguments = serde_json::json!({"query":query,"top_k":max_results});
                         let output = if exclude.is_empty() {

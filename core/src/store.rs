@@ -1,11 +1,27 @@
+#[path = "store_quick.rs"]
+mod quick;
+#[path = "store_scoped.rs"]
+mod scoped;
+pub(crate) use scoped::{ScopedRank, ScopedStatistics};
 #[path = "store_notes.rs"]
 mod notes_index;
 #[path = "store_retry.rs"]
 mod retry_index;
+#[path = "store_reindex.rs"]
+mod reindex_files;
 #[path = "store_progressive.rs"]
 mod progressive;
 #[path = "store_conversion_storage.rs"]
 mod conversion_storage;
+#[path = "store_names.rs"]
+mod file_names;
+#[path = "store_folder_times.rs"]
+mod folder_times;
+#[path = "store_move.rs"]
+mod moves;
+#[path = "store_transfer.rs"]
+mod transfer;
+pub(crate) use moves::move_exclusive;
 use crate::{ignore_rules, text, types::*};
 use crate::index_status::IndexOutcome;
 use anyhow::{bail, Context, Result};
@@ -26,6 +42,7 @@ use std::{
 // Leave room for source/decoded strings, chunk metadata, tokenization and vocabulary.
 const TEXT_PREPARATION_BUDGET: usize = 512 * 1024 * 1024;
 const SEARCH_PAGE_SIZE: usize = 20;
+const QUICK_RERANK_LIMIT: usize = 100;
 // Persisted by walk_entry so file-only recovery can distinguish directory errors.
 const DIRECTORY_READ_ERROR_PREFIX: &str = "无法读取目录：";
 const WATCH_LIMIT_ERROR: &str = "max_files_watch";
@@ -162,6 +179,8 @@ pub struct Store {
     query_path: PathBuf,
     runtime: Arc<RwLock<sag_protocol::runtime::RuntimeSettings>>,
     query_cache: Arc<Mutex<QueryCache>>,
+    names: Arc<Mutex<HashMap<PathBuf, Arc<file_names::Snapshot>>>>,
+    folder_times: Arc<Mutex<folder_times::Cache>>,
     text_preparation: Arc<PreparationBudget>,
     enhancement_sources: Arc<Mutex<HashMap<String, Vec<(String, String, String)>>>>,
     deferred_refresh: Arc<Mutex<HashSet<String>>>,
@@ -174,10 +193,12 @@ const QUERY_CACHE_ENTRIES: usize = 256;
 pub(crate) enum SearchScope<'a> {
     Paths(&'a [String]),
     Files(&'a [String]),
+    // The bundled help index filters by language but ranks across languages.
+    Help(&'a [String]),
 }
 impl<'a> SearchScope<'a> {
     pub(crate) fn paths(self) -> &'a [String] {
-        match self { Self::Paths(paths) | Self::Files(paths) => paths }
+        match self { Self::Paths(paths) | Self::Files(paths) | Self::Help(paths) => paths }
     }
     pub(crate) fn files_only(self) -> bool { matches!(self, Self::Files(_)) }
     pub(crate) fn contains(self, path: &Path) -> bool {
@@ -218,6 +239,7 @@ const SCOPE_DOCUMENT_IDS_SQL: &str = "WITH requested_files AS MATERIALIZED (
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct CandidateQuery {
+    scoped_rank: bool,
     expression: String,
     required: Option<String>,
     scope: Vec<String>,
@@ -229,6 +251,7 @@ struct CandidateQuery {
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 pub(crate) struct JevResultKey {
+    pub result_mode: crate::retrieval::ResultMode,
     pub query: String,
     pub scope: Vec<String>,
     pub files_only: bool,
@@ -245,16 +268,38 @@ pub(crate) struct JevResultKey {
     pub early_exit_bits: Option<u64>,
 }
 
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct QuickQuery {
+    query: String,
+    directories: Vec<String>,
+    exclude: Vec<String>,
+    page: usize,
+    page_size: usize,
+    roots: Vec<String>,
+    removed: Vec<String>,
+    show_hidden: bool,
+    skipped: Vec<String>,
+}
+
+// Only the ordering and indexed offsets are reusable. Never cache file contents or grants.
+struct QuickRanking {
+    rows: Vec<(Option<Candidate>, Option<Entry>)>,
+    total: usize,
+    sources: Vec<std::sync::Weak<file_names::Snapshot>>,
+}
+
 #[derive(Default)]
 struct QueryCache {
     version: Option<i64>,
     entries: IndexMap<CandidateQuery, Vec<Candidate>>,
+    quick: IndexMap<QuickQuery, Arc<QuickRanking>>,
     jev_results: IndexMap<JevResultKey, (Vec<Candidate>, Vec<crate::retrieval::Trace>)>,
     hits: usize,
     misses: usize,
     rank_stats: IndexMap<String, Vec<u8>>,
     frequencies: HashMap<String, usize>,
-    corpora: IndexMap<CorpusScope, Arc<crate::sag2_v10::Corpus>>,
+    corpora: IndexMap<CorpusScope, Arc<crate::sag2_v10::TitleIndex>>,
+    scoped: IndexMap<Arc<str>, Arc<ScopedStatistics>>,
     scope_documents: IndexMap<CorpusScope, Option<Arc<str>>>,
 }
 
@@ -263,11 +308,13 @@ impl QueryCache {
         if self.version.is_some_and(|current| version < current) { return false; }
         if self.version != Some(version) {
             self.entries.clear();
+            self.quick.clear();
             self.jev_results.clear();
             self.rank_stats.clear();
             self.frequencies.clear();
             self.corpora.clear();
             self.scope_documents.clear();
+            self.scoped.clear();
             self.version = Some(version);
         }
         true
@@ -397,13 +444,13 @@ fn hydrate_candidate(
             }
         }
     }
-    let lines: Vec<&str> = source
-        .split('\n')
-        .map(|l| l.trim_end_matches('\r'))
-        .collect();
     candidate.content = if !candidate.source_spans.is_empty() {
         text::source_content(source, &candidate.source_spans)
     } else {
+        let lines: Vec<&str> = source
+            .split('\n')
+            .map(|l| l.trim_end_matches('\r'))
+            .collect();
         candidate.source_ranges
             .iter()
             .map(|(s, e)| lines[s - 1..*e].join("\n"))
@@ -481,7 +528,7 @@ fn follows_official_update_language(config: &UpdateSettings) -> bool {
         && is_official_update_repository(&config.github_url)
 }
 
-const INDEX_SCHEMA_VERSION: i64 = 13;
+pub(crate) const INDEX_SCHEMA_VERSION: i64 = 13;
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
@@ -509,6 +556,7 @@ impl Store {
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
  CREATE TABLE IF NOT EXISTS roots(path TEXT PRIMARY KEY,name TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',error TEXT);
  CREATE TABLE IF NOT EXISTS chat_imports(identity TEXT PRIMARY KEY,path TEXT NOT NULL,output_hash TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS custom_skill_files(name TEXT PRIMARY KEY,files TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS agent_artifact_settings(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS agent_artifact_items(id TEXT PRIMARY KEY, stamp TEXT NOT NULL, digest TEXT, path TEXT, archive_digest TEXT);
  CREATE TABLE IF NOT EXISTS online_sources(id TEXT PRIMARY KEY, config TEXT NOT NULL, next_at INTEGER);
@@ -547,14 +595,24 @@ impl Store {
  CREATE VIRTUAL TABLE IF NOT EXISTS chunk_vocab USING fts5vocab(chunk_fts,'col');
  CREATE TABLE IF NOT EXISTS preferences(id INTEGER PRIMARY KEY CHECK(id=1),value TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY,title TEXT NOT NULL,messages TEXT NOT NULL,updated INTEGER NOT NULL,deleted INTEGER NOT NULL DEFAULT 0);
+ CREATE INDEX IF NOT EXISTS conversation_history ON conversations(deleted,coalesce(json_extract(messages,'$[0].help'),0),updated DESC,id,title);
  CREATE TABLE IF NOT EXISTS drafts(path TEXT PRIMARY KEY,value TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS metadata(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS pending_search_refresh(document_id INTEGER PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE);
+ CREATE TABLE IF NOT EXISTS retrieval_titles(document_id INTEGER PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,name TEXT NOT NULL,terms TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS retrieval_vocabulary(document_id INTEGER PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,terms TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS explore_summaries(document_id INTEGER PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,hash TEXT NOT NULL,algorithm INTEGER NOT NULL,terms TEXT NOT NULL);
  INSERT OR IGNORE INTO metadata VALUES(1,0);
 ")?;
         db.execute_batch(notes_index::SCHEMA)?;
+        db.execute_batch(crate::scheduled::SCHEMA)?;
+        let has_dismissed: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('scheduled_results') WHERE name='dismissed')",
+            [], |row| row.get(0),
+        )?;
+        if !has_dismissed {
+            db.execute("ALTER TABLE scheduled_results ADD COLUMN dismissed INTEGER NOT NULL DEFAULT 0", [])?;
+        }
         let has_size: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('documents') WHERE name='size')",
             [],
@@ -716,7 +774,8 @@ impl Store {
     }
     fn from_connection(path: &Path, db: Connection, location_file: &Path) -> Result<Self> {
         // Slots are cheap; open read connections only when a configured worker is used.
-        let query_readers = Arc::new((0..64).map(|_| Mutex::new(None)).collect());
+        // Scoped statistics use slots 1..=64 so fast search can always use slot 0.
+        let query_readers = Arc::new((0..=64).map(|_| Mutex::new(None)).collect());
         let mut attachment_backups = crate::data_directory::known_attachment_paths(&db, location_file)?;
         // A previously recorded mount or library root may now be a symlink.
         let resolved = attachment_backups.iter().filter_map(|path| path.canonicalize().ok()).collect::<Vec<_>>();
@@ -732,6 +791,8 @@ impl Store {
             query_path: path.to_path_buf(),
             runtime: Arc::new(RwLock::new(Default::default())),
             query_cache: Arc::new(Mutex::new(QueryCache::default())),
+            names: Arc::default(),
+            folder_times: Arc::default(),
             text_preparation: PreparationBudget::new(TEXT_PREPARATION_BUDGET),
             enhancement_sources: Arc::new(Mutex::new(HashMap::new())),
             deferred_refresh: Arc::new(Mutex::new(HashSet::new())),
@@ -749,6 +810,8 @@ impl Store {
             query_path: self.query_path.clone(),
             runtime: self.runtime.clone(),
             query_cache: self.query_cache.clone(),
+            names: self.names.clone(),
+            folder_times: self.folder_times.clone(),
             text_preparation: self.text_preparation.clone(),
             enhancement_sources: self.enhancement_sources.clone(),
             deferred_refresh: self.deferred_refresh.clone(),
@@ -797,8 +860,11 @@ impl Store {
         if follows_official_update_language(&settings.updates) {
             settings.updates.source = UpdateSource::Website;
         }
+        // A hosted provider is switched on by its saved key; the local provider
+        // parses with a command on this machine and never has one.
         settings.mineru.enabled = matches!(settings.document_parser, None | Some(DocumentParser::Mineru))
-            && crate::mineru::has_key(self.docling.data_directory(), &settings.mineru)?;
+            && (settings.mineru.provider == sag_protocol::mineru::MineruProvider::Local
+                || crate::mineru::has_key(self.docling.data_directory(), &settings.mineru)?);
         // The proxy password is kept with the model keys and only attached in memory.
         settings.model_proxy = settings.model_proxy
             .with_stored_password(crate::models::proxy_password(self.docling.data_directory())?);
@@ -825,18 +891,22 @@ impl Store {
         let mut ids = HashSet::new();
         for server in &s.mcp_servers {
             crate::mcp::validate(server)?;
-            if !ids.insert(&server.id) {
+            if server.id == crate::local_tools::ID || !ids.insert(&server.id) {
                 bail!("MCP 服务 ID 重复")
             }
         }
+        crate::skills::validate(s)?;
         for profile in s.model_profiles.values() {
             if profile.mcp_servers.iter().any(|id| !ids.contains(id))
-                || profile.mcp_tools.keys().any(|id| id != crate::sag_mcp::ID && !ids.contains(id))
+                || profile.mcp_tools.keys().any(|id| id != crate::sag_mcp::ID && id != crate::local_tools::ID && !ids.contains(id))
             {
                 bail!("模型绑定的 MCP 服务不存在")
             }
             if profile.mcp_tools.get(crate::sag_mcp::ID).is_some_and(|tools| tools.iter().any(|tool| !crate::sag_mcp::NAMES.contains(&tool.as_str()))) {
                 bail!("模型绑定了未知的 SAG 工具")
+            }
+            if profile.mcp_tools.get(crate::local_tools::ID).is_some_and(|tools| tools.iter().any(|name| !crate::local_tools::NAMES.contains(&name.as_str()))) {
+                bail!("模型绑定了未知的本地工具")
             }
         }
         if !(1..=64).contains(&s.index_workers) {
@@ -856,19 +926,41 @@ impl Store {
             bail!("检索参数超出允许范围")
         }
         for m in [&s.answer, &s.jev] {
+            if let Some(headers) = &m.headers {
+                crate::models::validate_model_headers(headers)?;
+            }
             let u = reqwest::Url::parse(&m.url).context("接口地址无效")?;
             if !matches!(u.scheme(), "http" | "https") || m.model.trim().is_empty() {
                 bail!("请填写 HTTP(S) 接口地址与模型名称")
             }
         }
-        if s.answer_context_tokens < 4096 {
-            bail!("回答上下文应至少为 4096 tokens")
+        if (1..4096).contains(&s.answer_context_tokens) {
+            bail!("回答上下文预算请填 0 或至少 4096 tokens")
         }
         if !(10..=600).contains(&s.timeout_secs) {
             bail!("超时应为 10–600 秒")
         }
         Ok(())
     }
+    // Only touch the server that issued the request. A name can be shared by
+    // several services, and the connection may have been edited while waiting.
+    pub(crate) fn mcp_confirmation_required(&self, server: &McpServer, always_allow: bool) -> Result<bool> {
+        let db = self.connection();
+        let (index, raw): (usize, String) = db.query_row(
+            "SELECT item.key, item.value FROM preferences, json_each(preferences.value, '$.mcp_servers') AS item
+             WHERE preferences.id=1 AND item.value->>'id'=?1",
+            [&server.id], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?.context("绑定的 MCP 服务不存在")?;
+        let saved: McpServer = serde_json::from_str(&raw)?;
+        anyhow::ensure!(saved.transport == server.transport && saved.url == server.url &&
+            saved.command == server.command && saved.args == server.args, "MCP 服务连接已更改，请重新提问");
+        if always_allow {
+            db.execute("UPDATE preferences SET value=json_set(value, ?1, json('false')) WHERE id=1",
+                [format!("$.mcp_servers[{index}].require_confirmation")])?;
+        }
+        Ok(saved.require_confirmation && !always_allow)
+    }
+
     pub fn save_settings(&self, s: &Settings) -> Result<()> {
         Self::validate_settings(s)?;
         let current = self.settings()?.conversion_storage;
@@ -881,6 +973,14 @@ impl Store {
         anyhow::ensure!(_storage.is_some() || previous.conversion_storage == s.conversion_storage,
             "转换结果存放位置已更改，请重新打开设置");
         let mut settings = s.clone();
+        // A settings payload without the field came from an older client; keep
+        // what is stored. An explicit empty map still clears the headers.
+        if settings.answer.headers.is_none() {
+            settings.answer.headers = previous.answer.headers.clone();
+        }
+        if settings.jev.headers.is_none() {
+            settings.jev.headers = previous.jev.headers.clone();
+        }
         let migration = if _storage.is_some() {
             settings.conversion_storage = self.validate_conversion_storage(&settings.conversion_storage)?;
             self.prepare_conversion_migration(&previous.conversion_storage, &settings.conversion_storage)?
@@ -912,6 +1012,7 @@ impl Store {
         settings.model_proxy.stored_password = None;
         let mut db = self.connection();
         let transaction = db.transaction()?;
+        crate::skills::save(&transaction, &mut settings.custom_skills, &previous.custom_skills)?;
         transaction.execute("INSERT INTO preferences VALUES(1,json_set(?, '$.update_source_migrated', json('true'))) ON CONFLICT(id) DO UPDATE SET value=excluded.value",[serde_json::to_string(&settings)?])?;
         if previous.file_types != s.file_types || previous.excluded != s.excluded || previous.convert_other_formats != s.convert_other_formats || previous.conversion_formats != s.conversion_formats {
             transaction.execute("UPDATE metadata SET version=version+1", [])?;
@@ -1052,6 +1153,10 @@ impl Store {
             DELETE FROM agent_artifact_items;
             DELETE FROM online_sources;
             DELETE FROM chat_import_schedules;
+            DELETE FROM scheduled_inputs;
+            DELETE FROM scheduled_tasks;
+            DELETE FROM scheduled_templates;
+            DELETE FROM scheduled_results;
             INSERT INTO preferences VALUES(1,'{\"conversion_storage\":{\"mode\":\"app_data\"},\"update_source_migrated\":true}');
             DELETE FROM chunk_fts;
             DELETE FROM documents;
@@ -1061,6 +1166,7 @@ impl Store {
         tx.commit()?;
         *self.runtime.write().expect("runtime settings poisoned") = Default::default();
         sag_protocol::photo::clear_attachments(self.docling.data_directory())?;
+        self.clear_tool_results()?;
         self.reclaim_storage(&db)
     }
     pub fn excluded_directories(&self) -> Result<Vec<String>> {
@@ -1169,24 +1275,29 @@ impl Store {
         Ok(restored_root.unwrap_or(root))
     }
     fn path_excluded(db: &Connection, path: &str) -> Result<bool> {
-        Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM root_exclusions e WHERE e.path=?1 OR instr(?1,e.path || ?2)=1 OR EXISTS(SELECT 1 FROM conversions cv WHERE cv.output=?1 AND (cv.source=e.path OR instr(cv.source,e.path || ?2)=1)))",
+        Ok(db.prepare_cached("SELECT EXISTS(SELECT 1 FROM root_exclusions e WHERE e.path=?1 OR instr(?1,e.path || ?2)=1 OR EXISTS(SELECT 1 FROM conversions cv WHERE cv.output=?1 AND (cv.source=e.path OR instr(cv.source,e.path || ?2)=1)))")?.query_row(
             params![path,std::path::MAIN_SEPARATOR.to_string()], |row| row.get(0))?)
     }
     pub fn is_excluded(&self, path: &Path) -> Result<bool> {
         if self.is_private_attachment(path) { return Ok(true); }
         Self::path_excluded(&self.connection(), &path_text(path)?)
     }
+    // Scoped searches resolve many paths. Avoid recounting every root's documents per file.
+    pub(crate) fn registered_root_paths(&self) -> Result<Vec<String>> {
+        let connection = self.connection();
+        let mut query = connection.prepare_cached("SELECT path FROM roots ORDER BY rowid")?;
+        let paths = query.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(paths)
+    }
     pub fn authorize(&self, path: &Path) -> Result<PathBuf> {
+        self.authorize_path(path, false)
+    }
+    pub(crate) fn authorize_path(&self, path: &Path, allow_excluded_item: bool) -> Result<PathBuf> {
         let canonical = path
             .canonicalize()
             .with_context(|| format!("路径不可用：{}", path.display()))?;
         anyhow::ensure!(!self.is_private_attachment(&canonical), "聊天照片不属于知识库");
-        let roots = {
-            let connection = self.connection();
-            let mut query = connection.prepare_cached("SELECT path FROM roots")?;
-            let paths = query.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            paths
-        };
+        let roots = self.registered_root_paths()?;
         let mut allowed = roots.iter().any(|root| canonical.starts_with(root));
         // A converted Markdown file can survive invalidation on disk. Reading it
         // requires a current, authorized source even when storage is inside a root.
@@ -1219,7 +1330,14 @@ impl Store {
         if !allowed {
             bail!("该路径不在已添加的文件夹内")
         };
-        if self.is_excluded(&canonical)? { bail!("此路径已从知识库移除，请先重新添加") }
+        // Desktop Reveal and Trash may target the excluded item itself,
+        // but it must never reach into an excluded directory.
+        let check = if allow_excluded_item {
+            canonical.parent().unwrap_or(&canonical)
+        } else {
+            &canonical
+        };
+        if self.is_excluded(check)? { bail!("此路径已从知识库移除，请先重新添加") }
         Ok(canonical)
     }
     // Preserve the path namespace used by an index created before a root became a symlink.
@@ -1228,19 +1346,19 @@ impl Store {
         if self.conversion_source(&canonical)?.is_some() { return Ok(canonical); }
         self.path_in_registered_root(canonical).map(|(path, _)| path)
     }
-    fn path_in_registered_root(&self, canonical: PathBuf) -> Result<(PathBuf, String)> {
-        let roots = self.roots()?;
-        if let Some(root) = roots.iter().find(|root| canonical.starts_with(&root.path)) {
-            return Ok((canonical, root.path.clone()));
+    pub(crate) fn path_in_registered_root(&self, canonical: PathBuf) -> Result<(PathBuf, String)> {
+        let roots = self.registered_root_paths()?;
+        if let Some(root) = roots.iter().find(|root| canonical.starts_with(root)) {
+            return Ok((canonical, root.clone()));
         }
         for root in roots {
-            let actual = match Path::new(&root.path).canonicalize() {
+            let actual = match Path::new(&root).canonicalize() {
                 Ok(path) => path,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error).with_context(|| format!("路径不可用：{}", root.path)),
+                Err(error) => return Err(error).with_context(|| format!("路径不可用：{root}")),
             };
             if let Ok(relative) = canonical.strip_prefix(actual) {
-                return Ok((Path::new(&root.path).join(relative), root.path));
+                return Ok((Path::new(&root).join(relative), root));
             }
         }
         bail!("目录已从知识库移除")
@@ -1309,33 +1427,97 @@ impl Store {
         self.connection().execute("UPDATE roots SET status='pending',error=NULL WHERE path=?", [root])?;
         Ok(())
     }
+    pub(crate) fn rename_entry(&self, path: &Path, name: &str, data_dir: &Path, file: bool) -> Result<(String, String)> {
+        let name = crate::scheduled::folder_name(name).map_err(|e| if file { anyhow::anyhow!("文件名无效") } else { e })?;
+        let valid_kind = if file { path.is_file() } else { path.is_dir() };
+        if self.authorize(path)? != path || !valid_kind || crate::docling::in_output(path)
+            || path.parent().is_none() || data_dir.canonicalize()?.starts_with(path)
+            || dirs::home_dir().is_some_and(|home| home.starts_with(path))
+        {
+            bail!("无法重命名此文件或文件夹")
+        }
+        let target = path.with_file_name(name);
+        let target_text = path_text(&target)?;
+        let root = self.roots()?.into_iter().find(|r| path.starts_with(&r.path)).context("此路径不在知识库中")?;
+        let _storage = self.conversion_storage_access.read().unwrap();
+        let mut db = self.connection();
+        let tx = db.transaction()?;
+        use crate::index_status::IndexLane;
+        if [IndexLane::Primary, IndexLane::Enhancement].iter().any(|lane| self.indexing.is_active(&root.path, *lane)) {
+            bail!("请等待索引完成后再重命名")
+        }
+        if target.try_exists()? || target.is_symlink() || Self::path_excluded(&tx, &target_text)? {
+            bail!("已存在同名文件或文件夹")
+        }
+        tx.execute_batch("PRAGMA defer_foreign_keys=ON")?;
+        crate::data_directory::rewrite_references(&tx, Some(&path_text(path)?), |current| {
+            let suffix = current.strip_prefix(path).ok()?;
+            Some(if suffix.as_os_str().is_empty() { target.clone() } else { target.join(suffix) })
+        })?;
+        let watch_root = if Path::new(&root.path) == path {
+            tx.execute("UPDATE roots SET name=? WHERE path=?", params![name, target_text])?;
+            target_text.clone()
+        } else {
+            if file {
+                tx.execute("UPDATE documents SET name=? WHERE path=?", params![name, target_text])?;
+            }
+            // Relative folder names contribute to the full-text title.
+            let prefix = format!("{}{}", target_text, std::path::MAIN_SEPARATOR);
+            tx.execute("INSERT OR IGNORE INTO pending_search_refresh SELECT id FROM documents WHERE path=?1 OR instr(path,?2)=1", params![target_text, prefix])?;
+            root.path
+        };
+        move_exclusive(path, &target)?;
+        if let Err(error) = tx.commit() {
+            move_exclusive(&target, path).with_context(|| format!("数据库更新失败：{error}，无法恢复原名称"))?;
+            return Err(error.into());
+        }
+        *self.folder_times.lock().unwrap() = Default::default();
+        Ok((target_text, watch_root))
+    }
     pub fn remove_path(&self, path: &Path) -> Result<()> {
+        self.remove_path_with(path, Removal::Exclude, || Ok(()))
+    }
+    // A failed filesystem move leaves the index transaction uncommitted.
+    pub(crate) fn remove_path_with(
+        &self,
+        path: &Path,
+        mode: Removal,
+        before_commit: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let value = path_text(path)?;
         let roots = self.roots()?;
-        if roots.iter().any(|root| root.path == value) { return self.remove_root(&value); }
+        if mode != Removal::Clear && roots.iter().any(|root| root.path == value) { return self.remove_root_with(&value, before_commit); }
         let _storage = self.conversion_storage_access.read().unwrap();
         let root = roots.iter().find(|root| path.starts_with(&root.path)).context("此路径不在知识库中")?;
         if !path.is_dir() && !path.is_file() { bail!("只能移除知识库中的文件或文件夹") }
         let mut db = self.connection();
         let tx = db.transaction()?;
-        if Self::path_excluded(&tx, &value)? { bail!("此路径已从知识库移除") }
+        if mode == Removal::Exclude && Self::path_excluded(&tx, &value)? { bail!("此路径已从知识库移除") }
         let prefix = format!("{}{}", value.trim_end_matches(std::path::MAIN_SEPARATOR), std::path::MAIN_SEPARATOR);
         tx.execute("DELETE FROM root_exclusions WHERE instr(path,?1)=1", [&prefix])?;
-        tx.execute("INSERT INTO root_exclusions(path,root) VALUES(?,?)", params![value,root.path])?;
+        if mode == Removal::Exclude {
+            tx.execute("INSERT INTO root_exclusions(path,root) VALUES(?,?)", params![value,root.path])?;
+        } else {
+            tx.execute("DELETE FROM root_exclusions WHERE path=?", [&value])?;
+        }
+        Self::remove_indexed_under_tx(&tx, &root.path, path)?;
+        tx.execute("UPDATE metadata SET version=version+1", [])?;
+        before_commit()?;
         if let Some(sources)=self.enhancement_sources.lock().unwrap().get(&root.path).cloned() {
             if sources.iter().any(|(source,_,_)|Path::new(source).starts_with(path)) {
                 self.indexing.cancel_lane(&root.path,crate::index_status::IndexLane::Enhancement);
                 self.deferred_refresh.lock().unwrap().insert(root.path.clone());
             }
         }
-        Self::remove_indexed_under_tx(&tx, &root.path, path)?;
-        tx.execute("UPDATE metadata SET version=version+1", [])?;
         tx.commit()?;
         drop(db);
         if root.status == "partial" { self.finish_indexing(&root.path)?; }
         Ok(())
     }
     pub fn remove_root(&self, path: &str) -> Result<()> {
+        self.remove_root_with(path, || Ok(()))
+    }
+    fn remove_root_with(&self, path: &str, before_commit: impl FnOnce() -> Result<()>) -> Result<()> {
         let _storage = self.conversion_storage_access.read().unwrap();
         let settings = self.settings()?;
         let mut c = self.connection();
@@ -1348,7 +1530,6 @@ impl Store {
         if !exists {
             bail!("只能移除已添加的顶层文件夹")
         };
-        self.indexing.cancel_root(path);
         // Snapshot the latest completed/basic ownership under the writer lock
         // before cascading mappings. Intermediate enhancement turns deliberately
         // avoid rewriting the whole journal for every document.
@@ -1358,11 +1539,16 @@ impl Store {
         tx.execute("DELETE FROM roots WHERE path=?", [path])?;
         Self::mark_note_sources_removed_tx(&tx, path, true)?;
         tx.execute("UPDATE metadata SET version=version+1", [])?;
+        before_commit()?;
+        self.indexing.cancel_root(path);
         tx.commit()?;
         self.indexing.cancel_root(path);
         Ok(())
     }
     pub fn entries(&self, path: &Path, show_hidden: bool) -> Result<Vec<Entry>> {
+        self.directory_entries(path, show_hidden, false)
+    }
+    pub(crate) fn directory_entries(&self, path: &Path, show_hidden: bool, include_removed: bool) -> Result<Vec<Entry>> {
         let path = self.authorize(path)?;
         let mut entries = vec![];
         for item in fs::read_dir(path)? {
@@ -1372,14 +1558,31 @@ impl Store {
                 continue;
             };
             let ty = item.file_type()?;
-            if ty.is_dir() && self.is_excluded(&item.path())? { continue; }
+            // The desktop browser may show a removed child for restoration. Opening it
+            // still requires authorization, and private attachments are never listed.
+            if ty.is_dir() && (if include_removed { self.is_private_attachment(&item.path()) } else { self.is_excluded(&item.path())? }) {
+                continue;
+            }
             if ty.is_file() && crate::docling::converted_markdown(&item.path()) && self.authorize(&item.path()).is_err() { continue; }
             if ty.is_dir() || ty.is_symlink() || ty.is_file() {
+                let (modified_ms, size) = if ty.is_file() || ty.is_dir() {
+                    let metadata = match item.metadata() {
+                        Ok(metadata) => metadata,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e.into()),
+                    };
+                    (metadata.modified()?.duration_since(UNIX_EPOCH).ok().map(|d| d.as_millis() as u64),
+                     ty.is_file().then_some(metadata.len()))
+                } else {
+                    (None, None)
+                };
                 entries.push(Entry {
                     path: path_text(&item.path())?,
                     name,
                     directory: ty.is_dir(),
                     symlink: ty.is_symlink(),
+                    modified_ms,
+                    size,
                 })
             }
         }
@@ -1392,6 +1595,74 @@ impl Store {
     }
     pub fn document(&self, path: &Path) -> Result<Document> {
         Ok(self.matching_document(path, |_| true)?.unwrap())
+    }
+    pub(crate) fn read_indexed_lines(
+        &self,
+        path: &Path,
+        start_line: usize,
+        limit: usize,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<sag_protocol::ReadOutput> {
+        anyhow::ensure!(start_line > 0, "start_line 必须从 1 开始");
+        anyhow::ensure!(
+            (1..=sag_protocol::READ_MAX_LINES).contains(&limit),
+            "limit 必须在 1 到 {} 之间",
+            sag_protocol::READ_MAX_LINES
+        );
+        anyhow::ensure!(self.authorize(path)? == path && path.is_file(), "请选择已索引的文件");
+        let indexed = self.indexed_path(path)?;
+        let exists: bool = self.connection().query_row(
+            "SELECT EXISTS(SELECT 1 FROM documents WHERE path=?)",
+            [path_text(&indexed)?],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(exists, "文件尚未索引或已从知识库移除");
+        let source_path = self.conversion_source(path)?.as_deref().map(path_text).transpose()?;
+        let (raw, _permit) = self.matching_input(path, &self.runtime_settings(), || cancel.is_cancelled())?;
+        let body = crate::document_text::read_borrowed(path, &raw)?;
+        let lines = text::Lines::new(&body);
+        let total_lines = lines.spans.len()
+            - usize::from(lines.spans.last() == Some(&(body.len(), body.len())));
+        let start = start_line - 1;
+        anyhow::ensure!(start < total_lines || (start == 0 && total_lines == 0),
+            "start_line 超出文件行数 {total_lines}");
+
+        // Bound escaped JSON as well. Each original byte can occupy up to six bytes in JSON.
+        const PAGE_BYTES: usize = 64 * 1024;
+        let offset = lines.spans[start].0;
+        let mut end = start;
+        let mut stop = offset;
+        while end < total_lines.min(start.saturating_add(limit)) {
+            let next = lines.spans.get(end + 1).map_or(body.len(), |line| line.0);
+            if next - offset > PAGE_BYTES {
+                anyhow::ensure!(end > start, "第 {start_line} 行超过 64 KiB，无法按整行返回");
+                break;
+            }
+            stop = next;
+            end += 1;
+        }
+        anyhow::ensure!(!cancel.is_cancelled(), "已停止");
+        anyhow::ensure!(self.authorize(path)? == path, "文件路径已变化，请重新搜索");
+        Ok(sag_protocol::ReadOutput {
+            path: path_text(path)?,
+            source_path,
+            start_line,
+            end_line: (end > start).then_some(end),
+            total_lines,
+            next_start_line: (end < total_lines).then_some(end + 1),
+            content: body[offset..stop].to_owned(),
+        })
+    }
+    /// Read-only preview. Never enqueue indexing or hand files to a configured remote parser.
+    pub(crate) fn preview_document(&self, path: &Path, cancel: impl Fn() -> bool) -> Result<String> {
+        let source = self.authorize(path)?;
+        anyhow::ensure!(source.is_file() && crate::anydoc::handles(&source), "不支持此文件格式");
+        let dir = tempfile::tempdir()?;
+        let output = dir.path().join("preview.md");
+        match crate::anydoc::convert_with_runtime(&source, &output, &self.runtime_settings(), cancel)? {
+            crate::anydoc::Outcome::Converted => Ok(fs::read_to_string(output)?),
+            crate::anydoc::Outcome::NeedsOcr(_) => anyhow::bail!("扫描件需要图片识别组件"),
+        }
     }
     pub(crate) fn clear_jev_cache(&self) {
         self.query_cache
@@ -1456,12 +1727,16 @@ impl Store {
         }
         Ok(map)
     }
-    pub(crate) fn matching_document(&self, path: &Path, matches: impl FnOnce(&str) -> bool) -> Result<Option<Document>> {
+    pub(crate) fn document_path(&self, path: &Path) -> Result<PathBuf> {
         let path = self.authorize(path)?;
-        let path = if crate::docling::is_source(&path) {
-            let output: Option<String> = self.connection().query_row("SELECT output FROM conversions WHERE source=? AND valid=1", [path_text(&path)?], |row| row.get(0)).optional()?;
-            self.authorize(Path::new(&output.context("请启用对应文件类型并完成转换后查看文档")?))?
-        } else { path };
+        if !crate::docling::is_source(&path) {
+            return Ok(path);
+        }
+        let output: Option<String> = self.connection().query_row("SELECT output FROM conversions WHERE source=? AND valid=1", [path_text(&path)?], |row| row.get(0)).optional()?;
+        self.authorize(Path::new(&output.context("请启用对应文件类型并完成转换后查看文档")?))
+    }
+    pub(crate) fn matching_document(&self, path: &Path, matches: impl FnOnce(&str) -> bool) -> Result<Option<Document>> {
+        let path = self.document_path(path)?;
         let raw = fs::read(&path)?;
         let body = crate::document_text::read_borrowed(&path, &raw)?;
         if !matches(&body) { return Ok(None); }
@@ -1482,6 +1757,21 @@ impl Store {
             body: body.into_owned(),
             hash: hash(&raw),
         }))
+    }
+    // Use the original document for scope checks, including external conversion storage.
+    pub(crate) fn scoped_outputs(&self, selected: &[String]) -> Result<Vec<String>> {
+        let db = self.connection();
+        let mut query = db.prepare("SELECT d.path, COALESCE(c.source,d.path) FROM documents d
+            LEFT JOIN conversions c ON c.output=d.path WHERE c.source IS NULL OR c.valid=1 ORDER BY d.path")?;
+        let mut rows = query.query([])?;
+        let mut paths = Vec::new();
+        while let Some(row) = rows.next()? {
+            let source = Path::new(row.get_ref(1)?.as_str()?);
+            if selected.iter().any(|dir| source.starts_with(dir)) {
+                paths.push(row.get(0)?);
+            }
+        }
+        Ok(paths)
     }
     pub fn files(&self) -> Result<Vec<FileInfo>> {
         let c = self.connection();
@@ -1506,6 +1796,13 @@ impl Store {
         content: &str,
         expected_hash: Option<&str>,
     ) -> Result<Document> {
+        if !text::is_markdown(path) {
+            bail!("请输入有效的 .md 文件名")
+        }
+        let target = self.save_text(path, content, expected_hash)?;
+        self.document(&target)
+    }
+    pub(crate) fn save_text(&self, path: &Path, content: &str, expected_hash: Option<&str>) -> Result<PathBuf> {
         let _storage = self.conversion_storage_access.read().unwrap();
         let parent = if expected_hash.is_some() && self.conversion_source(path)?.is_some() {
             self.authorize(path)?.parent().unwrap().to_path_buf()
@@ -1524,7 +1821,6 @@ impl Store {
         if name.is_empty()
             || reserved
             || name.contains(['/', '\\', ':', '\0', '?', '*', '<', '>', '|', '"'])
-            || !text::is_markdown(path)
             || name.trim_end_matches([' ', '.']) != name
         {
             bail!("请输入有效的 .md 文件名")
@@ -1540,8 +1836,8 @@ impl Store {
                 Some(bytes)
             }
             None => {
-                if target.exists() {
-                    bail!("同名文件已存在，请修改文件名")
+                if target.try_exists()? {
+                    return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "同名文件已存在，请修改文件名").into());
                 };
                 None
             }
@@ -1552,7 +1848,7 @@ impl Store {
         if let Some(bytes) = &old {
             let decoded = crate::document_text::decode(bytes)?;
             if decoded.body == content {
-                return self.document(&target);
+                return Ok(target);
             }
             if decoded.body.contains("\r\n") {
                 output = output.replace('\n', "\r\n")
@@ -1584,7 +1880,7 @@ impl Store {
         } else {
             temp.persist_noclobber(&target).map_err(|e| e.error)?;
         }
-        self.document(&target)
+        Ok(target)
     }
     fn root_status(&self, path: &str, status: &str, error: Option<&str>) -> Result<()> {
         self.connection().execute(
@@ -2596,6 +2892,11 @@ impl Store {
             }
             if converted_only == Some(true) { return Ok(DirectoryScan { files,indexed }); }
         }
+        // The text scan never enters hidden directories. When they are visible,
+        // let the first name search build a complete snapshot instead.
+        let mut snapshot = (converted_only == Some(false) && directory == root && !settings.show_hidden)
+            .then(|| file_names::Snapshot::new(settings, excluded));
+        let collect_names = snapshot.is_some();
         let output_target = converted_target.clone();
         let target = directory.to_path_buf();
         let excluded = excluded.to_vec();
@@ -2610,12 +2911,14 @@ impl Store {
                 && (entry.depth() == 0 || !(entry.file_type().is_some_and(|ty| ty.is_dir())
                     && entry.file_name().as_encoded_bytes().starts_with(b".")
                     && entry.file_name() != crate::docling::OUTPUT_DIRECTORY)
-                    && !names.iter().any(|name| entry.file_name() == name.as_str()))
+                    && (collect_names && entry.file_type().is_some_and(|t| t.is_file()) || !names.iter().any(|name| entry.file_name() == name.as_str())))
         });
         for entry in builder.build() {
             self.indexing.checkpoint_root(&root.to_string_lossy())?;
-            let Some(entry) = self.walk_entry(root, entry)? else { continue };
+            let Some(entry) = self.walk_entry(root, entry)? else { snapshot = None; continue };
             if let Some(error) = entry.error() { bail!("无法读取项目忽略规则：{error}") }
+            if let Some(names) = &mut snapshot { names.record(&entry); }
+            if collect_names && entry.depth() > 0 && settings.excluded.iter().any(|n| entry.file_name() == n.as_str()) { continue; }
             if (entry.path().starts_with(directory) || entry.path().starts_with(&converted_target)) && entry.file_type().is_some_and(|ty| ty.is_file())
                 && converted_only.is_none_or(|converted| converted == crate::docling::in_output(entry.path()))
                 && Self::indexable_path(entry.path(), rules.file(entry.path())?, settings)
@@ -2623,6 +2926,7 @@ impl Store {
                 files.push(entry.into_path());
             }
         }
+        if let Some(names) = snapshot { self.save_names(root, names); }
         Ok(DirectoryScan {files,indexed})
     }
     fn scan_directory(&self, root: &str, scan: &DirectoryScan, settings: &Settings, verify: bool, converted_only: Option<bool>, progress: impl Fn(IndexProgress)) -> Result<usize> {
@@ -3051,77 +3355,12 @@ impl Store {
         page: usize,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<EntrySearch> {
-        let entries = self.matching_name_entries(query, scope, cancel)?;
+        let entries = self.matching_name_entries(query, scope, cancel, &mut Vec::new())?;
         let total = entries.len();
         let page_size = SEARCH_PAGE_SIZE;
         let page = page.clamp(1, total.div_ceil(page_size).max(1));
         let entries = entries.into_iter().skip((page - 1) * page_size).take(page_size).collect();
         Ok(EntrySearch { entries, pagination: SearchPagination { total, page, page_size } })
-    }
-    fn matching_name_entries(
-        &self,
-        query: &str,
-        scope: &[String],
-        cancel: &tokio_util::sync::CancellationToken,
-    ) -> Result<Vec<Entry>> {
-        let query = query.trim().to_lowercase();
-        if query.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut matches = BTreeMap::new();
-        let settings = self.settings()?;
-        let scope: Arc<[PathBuf]> = scope.iter().map(PathBuf::from).collect();
-        for root in self.roots()? {
-            let path = Path::new(&root.path);
-            if !scope.is_empty() && !scope.iter().any(|item| item.starts_with(path) || path.starts_with(item))
-            {
-                continue;
-            }
-            let filters = scope.clone();
-            let excluded = self.index_exclusions(path)?;
-            let skipped_names = settings.excluded.clone();
-            let show_hidden = settings.show_hidden;
-            let mut walker = ignore_rules::builder(path);
-            walker.filter_entry(move |entry| {
-                let path = entry.path();
-                let name = entry.file_name();
-                (entry.depth() == 0 || show_hidden || !name.as_encoded_bytes().starts_with(b"."))
-                    && !crate::docling::in_output(path)
-                    && !excluded.iter().any(|excluded| path.starts_with(excluded))
-                    && (entry.depth() == 0 || !entry.file_type().is_some_and(|kind| kind.is_dir())
-                        || !skipped_names.iter().any(|excluded| name == excluded.as_str()))
-                    && (filters.is_empty()
-                        || filters.iter().any(|item| item.starts_with(path) || path.starts_with(item)))
-            });
-            for entry in walker.build() {
-                anyhow::ensure!(!cancel.is_cancelled(), "已停止");
-                let entry = match entry {
-                    Ok(entry) => entry,
-                    Err(error) if error.io_error().is_some_and(|io| matches!(
-                        io.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
-                    )) => continue,
-                    Err(error) => return Err(error.into()),
-                };
-                if let Some(error) = entry.error() { bail!("无法读取项目忽略规则：{error}") }
-                let path = entry.path();
-                if !scope.is_empty() && !scope.iter().any(|item| path.starts_with(item)) {
-                    continue;
-                }
-                let Some(kind) = entry.file_type().filter(|kind| kind.is_dir() || kind.is_file()) else {
-                    continue;
-                };
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let folded = name.to_lowercase();
-                let rank = if folded == query { 0 } else if folded.starts_with(&query) { 1 }
-                    else if folded.contains(&query) { 2 } else { continue };
-                let path = path_text(path)?;
-                matches.insert((rank, folded, path.clone()), Entry {
-                    path, name, directory: kind.is_dir(), symlink: false,
-                });
-            }
-        }
-        anyhow::ensure!(!cancel.is_cancelled(), "已停止");
-        Ok(matches.into_values().collect())
     }
     pub fn search_quick_page(
         &self,
@@ -3130,19 +3369,111 @@ impl Store {
         page: usize,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<QuickSearchPage> {
-        let page_size = SEARCH_PAGE_SIZE;
-        let entries = self.matching_name_entries(query, scope, cancel)?;
-        let paths = serde_json::to_string(&entries.iter().map(|entry| &entry.path).collect::<Vec<_>>())?;
-        let expression = text::match_query(query);
-        let fts = if expression.is_empty() {
-            "\"\"".to_owned()
-        } else {
-            format!("{{heading body}} : ({expression})")
-        };
-        let scope = serde_json::to_string(scope)?;
-        let page = page.max(1).min(i64::MAX as usize);
+        self.quick_search_checked(query, scope, &[], page, SEARCH_PAGE_SIZE, cancel, |_, _| true).map(|(page, _)| page)
+    }
 
-        // Rank one passage per original file, then merge and paginate before reading source text.
+    pub(crate) fn quick_search_checked(
+        &self,
+        query: &str,
+        directories: &[String],
+        exclude: &[String],
+        page: usize,
+        page_size: usize,
+        cancel: &tokio_util::sync::CancellationToken,
+        allowed: impl Fn(&Path, Option<&Path>) -> bool,
+    ) -> Result<(QuickSearchPage, bool)> {
+        anyhow::ensure!(!cancel.is_cancelled(), "已停止");
+        let page = page.max(1).min(i64::MAX as usize);
+        let version = self.version()?;
+        let settings = self.settings()?;
+        let key = QuickQuery {
+            query: query.to_owned(), directories: directories.to_vec(), exclude: exclude.to_vec(),
+            page, page_size, roots: self.registered_root_paths()?,
+            removed: self.excluded_directories()?, show_hidden: settings.show_hidden, skipped: settings.excluded,
+        };
+        let cached = {
+            let mut cache = self.query_cache.lock().unwrap();
+            cache.refresh(version);
+            cache.quick.get(&key).cloned()
+        };
+        let expression = text::match_query(query);
+        let fts = if expression.is_empty() { "\"\"".to_owned() } else { format!("{{heading body}} : ({expression})") };
+        let terms = text::search_terms(query);
+        let mut prepared = HashMap::new();
+        let mut documents = HashMap::new();
+        let ranking = match cached {
+            Some(ranking) if ranking.sources.iter().all(|s| s.upgrade().is_some_and(|names| names.current())) => ranking,
+            _ => {
+                let (mut ranking, seeds, entries) = self.quick_ranking(&key, &fts, cancel)?;
+                if seeds.len() > 1 {
+                    prepared = ranking.rerank(&key, &terms, seeds, entries, &allowed, cancel, &mut documents)?;
+                }
+                let ranking = Arc::new(ranking);
+                if !ranking.sources.is_empty() && self.version()? == version {
+                    let limit = self.runtime_settings().query_cache_entries;
+                    let mut cache = self.query_cache.lock().unwrap();
+                    if cache.version == Some(version) {
+                        cache.quick.insert(key, ranking.clone());
+                        while cache.quick.len() > limit { cache.quick.shift_remove_index(0); }
+                    }
+                }
+                ranking
+            }
+        };
+        let mut hits = Vec::new();
+        for (candidate, entry) in &ranking.rows {
+            anyhow::ensure!(!cancel.is_cancelled(), "已停止");
+            if let Some(c) = candidate {
+                if !allowed(Path::new(&c.path), c.source_path.as_deref().map(Path::new)) { continue; }
+                let result = match prepared.remove(&c.id) {
+                    Some(content) => Some(Candidate { content, ..c.clone() }),
+                    None => hydrate_candidate(c.clone(), &mut documents)?,
+                };
+                if let Some(mut result) = result {
+                    result.order = hits.len();
+                    if result.heading.contains("User · ") && text::is_markdown(Path::new(&result.path)) {
+                        result = related_chat_answer(&self.connection(), &fts, &result, &mut documents)?.unwrap_or(result);
+                    }
+                    hits.push(QuickSearchHit::Candidate(result));
+                    continue;
+                }
+            }
+            if let Some(entry) = entry {
+                if allowed(Path::new(&entry.path), None) {
+                    hits.push(QuickSearchHit::Entry(entry.clone()));
+                }
+            }
+        }
+        anyhow::ensure!(!cancel.is_cancelled(), "已停止");
+        let pagination = SearchPagination {
+            total: ranking.total.saturating_sub(ranking.rows.len() - hits.len()),
+            page: page.min(ranking.total.div_ceil(page_size).max(1)),
+            page_size,
+        };
+        let more = page < ranking.total.div_ceil(page_size);
+        Ok((QuickSearchPage { hits, pagination, terms }, more))
+    }
+
+    fn quick_ranking(
+        &self, key: &QuickQuery, fts: &str, cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<(QuickRanking, Vec<Candidate>, Vec<Entry>)> {
+        let mut sources = Vec::new();
+        let mut entries = self.matching_name_entries(&key.query, &key.directories, cancel, &mut sources)?;
+        let files_only = !key.exclude.is_empty();
+        if files_only {
+            let patterns = key.exclude.iter().map(|p| glob::Pattern::new(&p.replace('\\', "/")))
+                .collect::<Result<Vec<_>, _>>()?;
+            entries.retain(|entry| key.directories.iter().any(|dir| {
+                Path::new(&entry.path).strip_prefix(dir).is_ok_and(|relative| {
+                    !patterns.iter().any(|p| crate::cli_match::path_filter_matches(p, relative))
+                })
+            }));
+        }
+        let scope = serde_json::to_string(&self.search_scopes_excluding_each(&key.directories, &key.exclude)?)?;
+        let (page, page_size) = (key.page, key.page_size);
+        let paths = serde_json::to_string(&entries.iter().map(|entry| &entry.path).collect::<Vec<_>>())?;
+        // Keep file counts, name-only results and the BM25 tail unchanged. The
+        // first 100 passages can only reorder a prefix of the distinct files.
         let connection = self.connection();
         let mut statement = connection.prepare(
             "WITH names AS MATERIALIZED (
@@ -3152,11 +3483,13 @@ impl Store {
                 FROM chunk_fts JOIN chunks c ON c.id=chunk_fts.rowid
                 JOIN documents d ON d.id=c.document_id
                 LEFT JOIN conversions cv ON cv.output=d.path AND cv.valid=1
-                WHERE chunk_fts MATCH ?1 AND (json_array_length(?2)=0 OR EXISTS(
+                WHERE chunk_fts MATCH ?1 AND CASE WHEN ?6 THEN
+                    d.path IN (SELECT value FROM json_each(?2))
+                ELSE json_array_length(?2)=0 OR EXISTS(
                     SELECT 1 FROM json_each(?2) s
                     WHERE instr(replace(d.path,char(92),'/')||'/',rtrim(replace(s.value,char(92),'/'),'/')||'/')=1
                     OR instr(replace(cv.source,char(92),'/')||'/',rtrim(replace(s.value,char(92),'/'),'/')||'/')=1
-                ))
+                ) END
             ), best AS MATERIALIZED (
                 SELECT id,path,score FROM (
                     SELECT *,row_number() OVER (PARTITION BY path ORDER BY score,id) AS rank FROM matched
@@ -3167,49 +3500,40 @@ impl Store {
                 SELECT NULL,b.id,b.score FROM best b WHERE b.path NOT IN (SELECT path FROM names)
             ), stats AS MATERIALIZED (
                 SELECT count(*) AS total FROM combined
+            ), bounds AS (
+                SELECT (max(1,min(?4,(total+?5-1)/?5))-1)*?5 AS off FROM stats
             ), page_hits AS MATERIALIZED (
                 SELECT position,id,score FROM combined
                 ORDER BY id IS NULL,score,id,position
-                LIMIT ?5 OFFSET (SELECT (max(1,min(?4,(total+?5-1)/?5))-1)*?5 FROM stats)
+                LIMIT ?5 OFFSET (SELECT off FROM bounds)
+            ), seeds AS MATERIALIZED (
+                SELECT id,score FROM matched ORDER BY score,id
+                LIMIT (SELECT CASE WHEN off < ?7 THEN ?7 ELSE 0 END FROM bounds)
+            ), selected AS (
+                SELECT position,id,score,0 AS seed FROM page_hits
+                UNION ALL SELECT NULL,id,score,1 FROM seeds
             )
             SELECT c.id,d.id,d.path,d.name,c.heading,c.start_line,c.end_line,c.ranges,h.score,d.hash,c.spans,
-                (SELECT source FROM conversions WHERE output=d.path AND valid=1),h.position,stats.total
-            FROM page_hits h LEFT JOIN chunks c ON c.id=h.id LEFT JOIN documents d ON d.id=c.document_id
-            CROSS JOIN stats ORDER BY h.id IS NULL,h.score,h.id,h.position",
+                (SELECT source FROM conversions WHERE output=d.path AND valid=1),h.position,stats.total,h.seed
+            FROM selected h LEFT JOIN chunks c ON c.id=h.id LEFT JOIN documents d ON d.id=c.document_id
+            CROSS JOIN stats ORDER BY h.seed,h.id IS NULL,h.score,h.id,h.position",
         )?;
-        let mut rows = statement.query(params![fts, scope, paths, page, page_size])?;
-        let mut hits = Vec::new();
-        let mut documents = HashMap::new();
-        let mut total: usize = 0;
-        let mut skipped = 0;
+        let mut rows = statement.query(params![fts, scope, paths, page, page_size, files_only, QUICK_RERANK_LIMIT])?;
+        let mut ranked = Vec::new();
+        let mut seeds = Vec::new();
+        let mut total = 0;
         while let Some(row) = rows.next()? {
             anyhow::ensure!(!cancel.is_cancelled(), "已停止");
-            total = row.get(13)?;
-            let candidate = if row.get::<_, Option<i64>>(0)?.is_some() {
-                candidate_from_row(row, hits.len(), &mut documents)?
-            } else {
-                None
-            };
-            if let Some(candidate) = candidate {
-                let candidate = if candidate.heading.contains("User · ") && text::is_markdown(Path::new(&candidate.path)) {
-                    related_chat_answer(&connection, &fts, &candidate, &mut documents)?.unwrap_or(candidate)
-                } else {
-                    candidate
-                };
-                hits.push(QuickSearchHit::Candidate(candidate));
-            } else if let Some(position) = row.get::<_, Option<usize>>(12)? {
-                hits.push(QuickSearchHit::Entry(entries[position].clone()));
-            } else {
-                skipped += 1;
+            if row.get::<_, bool>(14)? {
+                seeds.push(candidate_metadata(row, seeds.len())?);
+                continue;
             }
+            total = row.get(13)?;
+            let candidate = row.get::<_, Option<i64>>(0)?.map(|_| candidate_metadata(row, ranked.len())).transpose()?;
+            let entry = row.get::<_, Option<usize>>(12)?.map(|position| entries[position].clone());
+            ranked.push((candidate, entry));
         }
-        anyhow::ensure!(!cancel.is_cancelled(), "已停止");
-        let pagination = SearchPagination {
-            total: total.saturating_sub(skipped),
-            page: page.min(total.div_ceil(page_size).max(1)),
-            page_size,
-        };
-        Ok(QuickSearchPage { hits, pagination, terms: text::search_terms(query) })
+        Ok((QuickRanking { rows: ranked, total, sources }, seeds, entries))
     }
     pub fn search_files_page(
         &self,
@@ -3289,9 +3613,22 @@ impl Store {
         excluded: &[i64],
         limit: usize,
     ) -> Result<Vec<Candidate>> {
+        self.candidate_query_with_rank(expression, required, scope, references, excluded, limit, None)
+    }
+    pub(crate) fn candidate_query_with_rank(
+        &self,
+        expression: &str,
+        required: Option<&str>,
+        scope: SearchScope<'_>,
+        references: &[String],
+        excluded: &[i64],
+        limit: usize,
+        rank: Option<&ScopedRank<'_>>,
+    ) -> Result<Vec<Candidate>> {
         let mut excluded = excluded.to_vec();
         excluded.sort_unstable();
-        self.candidate_query_on(0, CandidateQuery {
+        self.candidate_query_on(0, rank, CandidateQuery {
+            scoped_rank: rank.is_some(),
             expression: expression.to_owned(),
             required: required.map(str::to_owned),
             scope: scope.paths().to_vec(),
@@ -3311,7 +3648,7 @@ impl Store {
         excluded: &[i64],
         limit: usize,
     ) -> Result<Vec<Vec<Candidate>>> {
-        self.candidate_queries_in_scope(expression, required, SearchScope::Paths(scope), references, excluded, limit)
+        self.candidate_queries_in_scope(expression, required, SearchScope::Paths(scope), references, excluded, limit, None)
     }
     pub(crate) fn candidate_queries_in_scope(
         &self,
@@ -3321,6 +3658,7 @@ impl Store {
         references: &[String],
         excluded: &[i64],
         limit: usize,
+        rank: Option<&ScopedRank<'_>>,
     ) -> Result<Vec<Vec<Candidate>>> {
         let mut excluded = excluded.to_vec();
         excluded.sort_unstable();
@@ -3330,7 +3668,8 @@ impl Store {
                 let excluded = &excluded;
                 threads.spawn(move || -> Result<Vec<_>> {
                     (worker..required.len()).step_by(workers).map(|position| {
-                        let rows = self.candidate_query_on(worker, CandidateQuery {
+                        let rows = self.candidate_query_on(worker, rank, CandidateQuery {
+                            scoped_rank: rank.is_some(),
                             expression: expression.to_owned(),
                             required: Some(required[position].clone()),
                             scope: scope.paths().to_vec(),
@@ -3356,21 +3695,28 @@ impl Store {
         Ok(results)
     }
 
-    fn candidate_query_on(&self, reader: usize, key: CandidateQuery) -> Result<Vec<Candidate>> {
+    fn candidate_query_on(&self, reader: usize, rank: Option<&ScopedRank<'_>>, key: CandidateQuery) -> Result<Vec<Candidate>> {
         let mut slot = self.query_reader(reader)?;
         let connection = slot.as_mut().expect("query reader initialized");
         let transaction = connection.transaction()?;
         // The version and candidates come from the same SQLite read snapshot.
         let version = transaction.query_row("SELECT version FROM metadata WHERE id=1", [], |row| row.get(0))?;
+        if rank.is_some_and(|r| r.corpus.version != version) { bail!("索引已更新，请重新查询"); }
         let cached = self.query_cache.lock().expect("query cache mutex poisoned").get(version, &key);
         let metadata = if let Some(rows) = cached {
             rows
         } else {
-            let stats = self.rank_statistics(&transaction, version, &key.expression)?;
-            let rows = if stats.is_empty() { vec![] } else {
-                let scope = if key.files_only { SearchScope::Files(&key.scope) } else { SearchScope::Paths(&key.scope) };
-                let documents = self.scope_document_ids(&transaction, version, scope, &key.references)?;
-                Self::query_candidate_metadata(&transaction, &key, &stats, documents.as_deref())?
+            let rows = if let Some(rank) = rank {
+                if rank.stats.is_empty() { vec![] } else {
+                    Self::query_candidate_metadata(&transaction, &key, &rank.stats, Some(&rank.corpus.documents))?
+                }
+            } else {
+                let stats = self.rank_statistics(&transaction, version, &key.expression)?;
+                if stats.is_empty() { vec![] } else {
+                    let scope = if key.files_only { SearchScope::Files(&key.scope) } else { SearchScope::Paths(&key.scope) };
+                    let documents = self.scope_document_ids(&transaction, version, scope, &key.references)?;
+                    Self::query_candidate_metadata(&transaction, &key, &stats, documents.as_deref())?
+                }
             };
             self.query_cache.lock().expect("query cache mutex poisoned").insert_with_limit(version, key, rows.clone(), self.runtime_settings().query_cache_entries);
             rows
@@ -3582,20 +3928,12 @@ impl Store {
         }
         Ok(result)
     }
-    pub(crate) fn retrieval_statistics(
-        &self,
-        scope: &[String],
-        references: &[String],
-        cancel: &tokio_util::sync::CancellationToken,
-    ) -> Result<Arc<crate::sag2_v10::Corpus>> {
-        self.retrieval_statistics_in_scope(SearchScope::Paths(scope), references, cancel)
-    }
-    pub(crate) fn retrieval_statistics_in_scope(
+    pub(crate) fn retrieval_titles_in_scope(
         &self,
         scope: SearchScope<'_>,
         references: &[String],
         cancel: &tokio_util::sync::CancellationToken,
-    ) -> Result<Arc<crate::sag2_v10::Corpus>> {
+    ) -> Result<Arc<crate::sag2_v10::TitleIndex>> {
         let version = self.version()?;
         let key = CorpusScope { scope: scope.paths().to_vec(), files_only: scope.files_only(), references: references.to_vec() };
         {
@@ -3607,6 +3945,82 @@ impl Store {
                 }
             }
         }
+        use crate::sag2_v10::TitleIndex;
+        let (mut rows, writable) = {
+            let mut db = self.connection();
+            let tx = db.transaction()?;
+            let snapshot: i64 = tx.query_row("SELECT version FROM metadata WHERE id=1", [], |r| r.get(0))?;
+            if snapshot != version { bail!("索引已更新，请重新查询") }
+            let documents = self.scope_document_ids(&tx, snapshot, scope, references)?;
+            // Read-only clients can open an index created before the title cache existed.
+            let writable = !tx.is_readonly("main")?;
+            let cached = writable || tx.table_exists(None, "retrieval_titles")?;
+            let columns = if cached {
+                "SELECT d.id,d.name,t.terms FROM documents d LEFT JOIN retrieval_titles t ON t.document_id=d.id AND t.name=d.name"
+            } else {
+                "SELECT d.id,d.name,NULL FROM documents d"
+            };
+            let mut query = tx.prepare(&format!("{columns} WHERE EXISTS(SELECT 1 FROM chunks c WHERE c.document_id=d.id)
+                AND (?1 IS NULL OR d.id IN (SELECT value FROM json_each(?1)))"))?;
+            let rows = query.query_map([documents.as_deref()], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))
+            })?.collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(query);
+            tx.commit()?;
+            (rows, writable)
+        };
+        // Tokenize only new or renamed files, outside the database lock.
+        let mut missing = Vec::new();
+        for (i, (_, name, terms)) in rows.iter_mut().enumerate() {
+            if cancel.is_cancelled() { bail!("已停止") }
+            if terms.is_none() {
+                *terms = Some(TitleIndex::terms(name));
+                missing.push(i);
+            }
+        }
+        if writable && !missing.is_empty() {
+            let mut db = self.connection();
+            let tx = db.transaction()?;
+            let current: i64 = tx.query_row("SELECT version FROM metadata WHERE id=1", [], |r| r.get(0))?;
+            if current != version { bail!("索引已更新，请重新查询") }
+            let mut insert = tx.prepare("INSERT OR REPLACE INTO retrieval_titles(document_id,name,terms) VALUES(?,?,?)")?;
+            for i in missing {
+                if cancel.is_cancelled() { bail!("已停止") }
+                let (id, name, terms) = &rows[i];
+                insert.execute(params![id, name, terms])?;
+            }
+            drop(insert);
+            tx.commit()?;
+        }
+        let corpus = Arc::new(TitleIndex::new(rows.into_iter().map(|(_, name, terms)| (name, terms.unwrap())))?);
+        if cancel.is_cancelled() { bail!("已停止") }
+        if self.version()? != version { bail!("索引已更新，请重新查询") }
+        let mut cache = self.query_cache.lock().expect("query cache mutex poisoned");
+        if cache.refresh(version) {
+            cache.corpora.insert(key, corpus.clone());
+            while cache.corpora.len() > self.runtime_settings().corpus_cache_entries { cache.corpora.shift_remove_index(0); }
+        }
+        Ok(corpus)
+    }
+
+    // Full vocabulary statistics are only needed for the reference ranking tests.
+    #[cfg(test)]
+    pub(crate) fn retrieval_statistics(
+        &self,
+        scope: &[String],
+        references: &[String],
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<Arc<crate::sag2_v10::Corpus>> {
+        self.retrieval_statistics_in_scope(SearchScope::Paths(scope), references, cancel)
+    }
+    #[cfg(test)]
+    pub(crate) fn retrieval_statistics_in_scope(
+        &self,
+        scope: SearchScope<'_>,
+        references: &[String],
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<Arc<crate::sag2_v10::Corpus>> {
+        let version = self.version()?;
         let rows = {
             let mut db = self.connection();
             let tx = db.transaction()?;
@@ -3653,11 +4067,6 @@ impl Store {
                 tx.execute("INSERT INTO retrieval_vocabulary(document_id,terms) VALUES(?,?) ON CONFLICT(document_id) DO UPDATE SET terms=excluded.terms", params![id, terms])?;
             }
             tx.commit()?;
-        }
-        let mut cache = self.query_cache.lock().expect("query cache mutex poisoned");
-        if cache.refresh(version) {
-            cache.corpora.insert(key, corpus.clone());
-            while cache.corpora.len() > self.runtime_settings().corpus_cache_entries { cache.corpora.shift_remove_index(0); }
         }
         Ok(corpus)
     }
@@ -3741,16 +4150,44 @@ impl Store {
     /// authorized folder are kept, so every path can be loaded by the app later.
     pub fn attach_figures(&self, candidate: &mut Candidate) {
         let path = Path::new(&candidate.path);
+        let ranges = Self::figure_ranges(candidate);
         let converted = crate::docling::in_output(path)
             || self.conversion_source(path).ok().flatten().is_some();
         let found = if converted {
-            crate::figures::manifest_figures(path, &candidate.source_ranges).unwrap_or_default()
+            let mut figures = crate::figures::manifest_figures(path, &ranges).unwrap_or_default();
+            if figures.len() < crate::figures::MAX_PER_CANDIDATE {
+                let mut seen_ids: HashSet<String> =
+                    figures.iter().map(|figure| figure.id.clone()).collect();
+                let from_source = crate::figures::source_figures(path, &ranges, true);
+                let extra = if from_source.is_empty()
+                    && figures.is_empty()
+                    && !crate::figures::has_manifest(path)
+                {
+                    crate::figures::content_figures(path, &candidate.content)
+                } else {
+                    from_source
+                };
+                for figure in extra {
+                    if figures.len() >= crate::figures::MAX_PER_CANDIDATE {
+                        break;
+                    }
+                    if seen_ids.insert(figure.id.clone()) {
+                        figures.push(figure);
+                    }
+                }
+            }
+            figures
         } else if text::is_markdown(path)
             || path.extension().is_some_and(|extension| {
                 extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("htm")
             })
         {
-            crate::figures::content_figures(path, &candidate.content)
+            let from_source = crate::figures::source_figures(path, &ranges, false);
+            if from_source.is_empty() {
+                crate::figures::content_figures(path, &candidate.content)
+            } else {
+                from_source
+            }
         } else {
             vec![]
         };
@@ -3761,6 +4198,99 @@ impl Store {
                 self.authorize(path).is_ok() || self.authorize_image(path).is_ok()
             })
             .collect();
+    }
+    fn figure_ranges(candidate: &Candidate) -> Vec<(usize, usize)> {
+        if candidate.source_ranges.is_empty() {
+            return if candidate.start_line > 0 && candidate.end_line >= candidate.start_line {
+                vec![(candidate.start_line, candidate.end_line)]
+            } else {
+                vec![]
+            };
+        }
+        // Bridge small internal gaps (such as 1-2 blank-line-padded image lines omitted by
+        // the chunker between adjacent lines of one passage) without spanning across distant
+        // spans like a table header and a far-away row.
+        let mut sorted = candidate.source_ranges.clone();
+        sorted.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(sorted.len());
+        for (start, end) in sorted {
+            if let Some(last) = merged.last_mut() {
+                if start <= last.1.saturating_add(6) {
+                    last.1 = last.1.max(end);
+                    continue;
+                }
+            }
+            merged.push((start, end));
+        }
+        merged
+    }
+    pub fn conversation(&self, id: &str) -> Result<Conversation> {
+        let (title, messages, updated): (String, String, i64) = self.connection().query_row(
+            "SELECT title,messages,updated FROM conversations WHERE id=? AND deleted=0",
+            [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).optional()?.context("对话不存在")?;
+        Ok(Conversation {
+            id: id.to_owned(), title, updated, deleted: false,
+            messages: serde_json::from_str(&messages)?,
+        })
+    }
+
+    pub fn conversation_page(
+        &self, help: bool, offset: usize, limit: Option<usize>, query: Option<&str>,
+    ) -> Result<Vec<ConversationSummary>> {
+        // All turns in a conversation have the same scope. The covering index
+        // lets ordinary pages skip the messages column entirely.
+        let reader = self.query_reader(0)?;
+        let db = reader.as_ref().unwrap();
+        let terms: Vec<_> = query.unwrap_or_default().split_whitespace().map(str::to_lowercase).collect();
+        let scope = "FROM conversations WHERE deleted=0 AND coalesce(json_extract(messages,'$[0].help'),0)=? ORDER BY updated DESC,id";
+        let mut out = Vec::new();
+        if terms.is_empty() {
+            let mut stmt = db.prepare(&format!("SELECT id,title,updated {scope} LIMIT ? OFFSET ?"))?;
+            let mut rows = stmt.query(params![help, limit.map(i64::try_from).transpose()?.unwrap_or(-1), offset])?;
+            while let Some(row) = rows.next()? {
+                out.push(ConversationSummary {
+                    id: row.get(0)?, title: row.get(1)?, updated: row.get(2)?, snippet: None,
+                });
+            }
+            return Ok(out);
+        }
+
+        #[derive(serde::Deserialize)]
+        struct Turn { question: String, answer: String }
+        let mut stmt = db.prepare(&format!("SELECT id,title,updated,messages {scope}"))?;
+        let mut rows = stmt.query([help])?;
+        let mut skipped = 0;
+        while let Some(row) = rows.next()? {
+            let title: String = row.get(1)?;
+            let turns: Vec<Turn> = serde_json::from_str(row.get_ref(3)?.as_str()?)?;
+            let content = turns.into_iter().flat_map(|m| [m.question, m.answer]).collect::<Vec<_>>().join("\n");
+            let text = format!("{title}\n{content}").to_lowercase();
+            if !terms.iter().all(|term| text.contains(term)) { continue }
+            if skipped < offset { skipped += 1; continue }
+            let lower = content.to_lowercase();
+            let start = lower.find(&terms[0]).map_or(0, |i| lower[..i].chars().count().saturating_sub(32));
+            let mut chars = content.chars().skip(start);
+            let mut snippet: String = chars.by_ref().take(140).collect();
+            if start > 0 { snippet.insert(0, '…'); }
+            if chars.next().is_some() { snippet.push('…'); }
+            out.push(ConversationSummary {
+                id: row.get(0)?, title, updated: row.get(2)?, snippet: Some(snippet),
+            });
+            if Some(out.len()) == limit { break }
+        }
+        Ok(out)
+    }
+
+    pub fn set_conversations_deleted(&self, ids: &[String], deleted: bool) -> Result<()> {
+        let mut db = self.connection();
+        let tx = db.transaction()?;
+        {
+            let mut stmt = tx.prepare("UPDATE conversations SET deleted=? WHERE id=?")?;
+            for id in ids { stmt.execute(params![deleted, id])?; }
+        }
+        tx.commit()?;
+        Ok(())
     }
     pub fn conversations(&self) -> Result<Vec<Conversation>> {
         let c = self.connection();
@@ -3786,9 +4316,43 @@ impl Store {
         let connection = self.connection();
         connection.execute_batch("PRAGMA secure_delete=ON; DELETE FROM conversations;")?;
         sag_protocol::photo::clear_attachments(self.docling.data_directory())?;
+        self.clear_tool_results()?;
         let busy: i64 = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
         if busy != 0 {
             bail!("对话已删除，但数据库日志仍在使用，请稍后再次清空以完成清理")
+        }
+        Ok(())
+    }
+    pub fn clear_tool_results(&self) -> Result<()> {
+        let directory = self.docling.data_directory().join("tool-results");
+        if directory.exists() {
+            fs::remove_dir_all(&directory)?;
+        }
+        Ok(())
+    }
+    pub fn cleanup_tool_results(&self, max_age: std::time::Duration) -> Result<()> {
+        let directory = self.docling.data_directory().join("tool-results");
+        if !directory.is_dir() {
+            return Ok(());
+        }
+        let now = std::time::SystemTime::now();
+        for entry in fs::read_dir(&directory)? {
+            let entry = entry?;
+            let path = entry.path();
+            let expired = entry
+                .metadata()
+                .ok()
+                .and_then(|metadata| metadata.modified().ok())
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age > max_age);
+            if !expired {
+                continue;
+            }
+            if path.is_dir() {
+                let _ = fs::remove_dir_all(&path);
+            } else {
+                let _ = fs::remove_file(&path);
+            }
         }
         Ok(())
     }
@@ -3817,11 +4381,7 @@ impl Store {
         Ok(())
     }
     pub fn replace_messages(&self, id: &str, mut messages: Vec<Message>) -> Result<Conversation> {
-        let mut conversation = self
-            .conversations()?
-            .into_iter()
-            .find(|c| c.id == id)
-            .context("对话不存在")?;
+        let mut conversation = self.conversation(id)?;
         // Summaries refer to absolute positions and content in the previous
         // transcript. Deleting, editing, reordering or restoring messages makes
         // those references unsafe; rebuild from the retained raw messages.
@@ -3859,8 +4419,186 @@ impl Store {
         Ok(())
     }
 }
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Removal {
+    Exclude,
+    Delete,
+    Clear,
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn move_entries_preserves_index_exclusions_and_task_paths() {
+        let (dir, store, root) = setup();
+        let data = dir.path().join("app");
+        let dest = root.with_file_name("archive");
+        fs::create_dir(&dest).unwrap();
+        store.add_root(&dest).unwrap();
+        let file = root.join("report.md");
+        let folder = root.join("assets");
+        fs::create_dir(&folder).unwrap();
+        fs::write(&file, "text").unwrap();
+        fs::write(folder.join("a.md"), "a").unwrap();
+        fs::write(folder.join("private.md"), "private").unwrap();
+        store.remove_path(&folder.join("private.md")).unwrap();
+        store.scan(root.to_str().unwrap(), |_| {}).unwrap();
+        let before = store.files().unwrap();
+        let task = serde_json::json!({"sources":[folder],"output":root});
+        store.connection().execute("INSERT INTO scheduled_tasks(id,config) VALUES('t',?)", [task.to_string()]).unwrap();
+        let paths = [file.clone(), folder.clone()];
+        assert!(store.move_entries(&paths, &folder, &data).is_err());
+        assert!(store.move_entries(&paths, &data, &data).is_err());
+        fs::write(dest.join("assets"), "existing").unwrap();
+        assert!(store.move_entries(&paths, &dest, &data).is_err());
+        assert!(file.exists() && folder.exists());
+        assert_eq!(fs::read_to_string(dest.join("assets")).unwrap(), "existing");
+        fs::remove_file(dest.join("assets")).unwrap();
+        let (owner, moved) = store.move_entries(&paths, &dest, &data).unwrap();
+        assert_eq!(Path::new(&owner), dest);
+        assert_eq!(moved, vec![dest.join("report.md"),dest.join("assets")]);
+        assert!(!file.exists() && !folder.exists());
+        assert_eq!(fs::read_to_string(dest.join("assets/a.md")).unwrap(), "a");
+        assert!(store.is_excluded(&dest.join("assets/private.md")).unwrap());
+        let after = store.files().unwrap();
+        assert_eq!(after.len(), 2);
+        for item in before {
+            let updated = after.iter().find(|f| f.id == item.id).unwrap();
+            assert_eq!(Path::new(&updated.path), dest.join(Path::new(&item.path).strip_prefix(&root).unwrap()));
+        }
+        let task: String = store.connection().query_row("SELECT config FROM scheduled_tasks WHERE id='t'", [], |r|r.get(0)).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&task).unwrap()["sources"][0], dest.join("assets").to_str().unwrap());
+        store.move_entries(&[dest.join("report.md")], &dest.join("assets"), &data).unwrap();
+        assert!(dest.join("assets/report.md").exists());
+    }
+
+    #[test]
+    fn rename_file_keeps_index_and_rejects_overwrites() {
+        let (dir, store, root) = setup();
+        let file = root.join("old.md");
+        fs::write(&file, "example").unwrap();
+        fs::write(root.join("taken.md"), "other").unwrap();
+        store.scan(root.to_str().unwrap(), |_| {}).unwrap();
+        let id = store.files().unwrap().into_iter().find(|f| f.name == "old.md").unwrap().id;
+        for bad in ["../outside", "taken.md", ""] {
+            assert!(store.rename_entry(&file, bad, dir.path(), true).is_err());
+        }
+        let (target, watch) = store.rename_entry(&file, "report.md", dir.path(), true).unwrap();
+        assert!(!file.exists());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "example");
+        store.update_paths(&watch, &[PathBuf::from(&target)], |_| {}).unwrap();
+        let record = store.files().unwrap().into_iter().find(|f| f.id == id).unwrap();
+        assert_eq!((record.name.as_str(), record.path), ("report.md", target));
+        let entry = store.entries(&root, false).unwrap().into_iter().find(|e| e.name == "report.md").unwrap();
+        assert_eq!(entry.size, Some(7));
+        assert!(entry.modified_ms.is_some());
+    }
+    #[test]
+    fn rename_folder_keeps_index_and_scheduled_paths() {
+        let (dir, store, root) = setup();
+        let child = root.join("项目");
+        let sibling = root.join("项目二");
+        for folder in [&child, &sibling] {
+            fs::create_dir(folder).unwrap();
+            fs::write(folder.join("a.md"), "example").unwrap();
+        }
+        store.scan(root.to_str().unwrap(), |_| {}).unwrap();
+        let file = store.files().unwrap().into_iter().find(|f| Path::new(&f.path).starts_with(&child)).unwrap();
+        let task = serde_json::json!({"sources":[child, sibling], "output":root});
+        store.connection().execute("INSERT INTO scheduled_tasks(id,config) VALUES('t',?)", [task.to_string()]).unwrap();
+        store.connection().execute("INSERT INTO scheduled_inputs VALUES('t',?,'hash')", [&file.path]).unwrap();
+        store.connection().execute("INSERT INTO scheduled_results(path,task,title,created,excerpt) VALUES(?,'t','title',1,'')", [&file.path]).unwrap();
+        for bad in ["../outside", "项目二", "", "."] {
+            assert!(store.rename_entry(&child, bad, dir.path(), false).is_err());
+            assert!(child.join("a.md").is_file());
+        }
+        let (target, watch) = store.rename_entry(&child, "archive", dir.path(), false).unwrap();
+        assert_eq!(watch, path_text(&root).unwrap());
+        store.update_paths(&watch, &[PathBuf::from(target)], |_| {}).unwrap();
+        assert!(store.has_candidate_match("title:archive", &[], &[], &[]).unwrap());
+        let (target, watch) = store.rename_entry(&root, "library", dir.path(), false).unwrap();
+        assert_eq!(target, watch);
+        let renamed = PathBuf::from(target);
+        let new_file = renamed.join("archive/a.md");
+        assert_eq!(store.roots().unwrap()[0].name, "library");
+        assert!(new_file.is_file() && !root.exists());
+        assert_eq!(store.files().unwrap().iter().find(|f| f.id == file.id).unwrap().path, path_text(&new_file).unwrap());
+        assert!(store.authorize(&new_file).is_ok());
+        let db = store.connection();
+        let config: String = db.query_row("SELECT config FROM scheduled_tasks", [], |r| r.get(0)).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&config).unwrap(),
+            serde_json::json!({"sources":[renamed.join("archive"),renamed.join("项目二")],"output":renamed}));
+        for table in ["scheduled_inputs", "scheduled_results"] {
+            let path: String = db.query_row(&format!("SELECT path FROM {table}"), [], |r| r.get(0)).unwrap();
+            assert_eq!(path, path_text(&new_file).unwrap());
+        }
+    }
+
+    #[test]
+    fn trash_file_and_folder_exclusions_are_cleared_only_after_a_successful_move() {
+        let (dir, store, root) = setup();
+        let path = root.join("report.md");
+        fs::write(&path, "# Report").unwrap();
+        store.scan(root.to_str().unwrap(), |_| {}).unwrap();
+        store.remove_path(&path).unwrap();
+        assert!(store.authorize(&path).is_err());
+        assert_eq!(store.authorize_path(&path, true).unwrap(), path);
+        let result = store.remove_path_with(&path, Removal::Delete, || bail!("Trash unavailable"));
+        assert_eq!(result.unwrap_err().to_string(), "Trash unavailable");
+        assert!(path.is_file() && store.is_excluded(&path).unwrap());
+
+        let moved = dir.path().join("moved.md");
+        store.remove_path_with(&path, Removal::Delete, || Ok(fs::rename(&path, &moved)?)).unwrap();
+        assert!(store.excluded_directories().unwrap().is_empty());
+        fs::write(&path, "# New report").unwrap();
+        store.scan(root.to_str().unwrap(), |_| {}).unwrap();
+        assert_eq!(store.files().unwrap().len(), 1);
+        assert!(store.authorize_path(&moved, true).is_err());
+
+        let folder = root.join("excluded");
+        fs::create_dir(&folder).unwrap();
+        let child = folder.join("private.md");
+        fs::write(&child, "private").unwrap();
+        store.remove_path(&folder).unwrap();
+        assert!(store.authorize_path(&child, true).is_err());
+        assert!(store.authorize(&folder).is_err());
+        assert_eq!(store.authorize_path(&folder, true).unwrap(), folder);
+        let nested = folder.join("nested");
+        fs::create_dir(&nested).unwrap();
+        assert!(store.authorize_path(&nested, true).is_err());
+        assert!(store.remove_path_with(&folder, Removal::Delete, || bail!("Trash unavailable")).is_err());
+        assert!(child.is_file() && store.is_excluded(&folder).unwrap());
+        let moved = dir.path().join("moved-folder");
+        store.remove_path_with(&folder, Removal::Delete, || Ok(fs::rename(&folder, &moved)?)).unwrap();
+        assert!(moved.join("private.md").is_file());
+        assert!(!store.is_excluded(&folder).unwrap());
+    }
+
+    #[test]
+    fn trash_folder_keeps_index_on_move_failure_and_removes_it_on_success() {
+        for is_root in [true, false] {
+            let (dir, store, root) = setup();
+            let folder = if is_root { root.clone() } else { root.join("nested") };
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("original.md"), "# Original\n\nStill on disk.").unwrap();
+            store.scan(root.to_str().unwrap(), |_| {}).unwrap();
+            assert_eq!(store.files().unwrap().len(), 1);
+
+            let result = store.remove_path_with(&folder, Removal::Delete, || bail!("Trash unavailable"));
+            assert_eq!(result.unwrap_err().to_string(), "Trash unavailable");
+            assert_eq!(store.files().unwrap().len(), 1);
+            assert!(store.authorize(&folder).is_ok());
+            assert!(folder.join("original.md").is_file());
+
+            let moved = dir.path().join("moved");
+            store.remove_path_with(&folder, Removal::Delete, || Ok(fs::rename(&folder, &moved)?)).unwrap();
+            assert!(!folder.exists());
+            assert!(moved.join("original.md").is_file());
+            assert!(store.files().unwrap().is_empty());
+            assert_eq!(store.roots().unwrap().is_empty(), is_root);
+        }
+    }
+
     #[test]
     fn removing_a_root_wakes_paused_scan_and_update_entries() {
         for update in [false,true] {
@@ -3979,7 +4717,7 @@ mod tests {
         assert_eq!(store.runtime_settings().query_workers, 1);
     }
 
-    fn setup() -> (tempfile::TempDir, Store, PathBuf) {
+    pub(super) fn setup() -> (tempfile::TempDir, Store, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let notes = dir.path().join("notes");
         fs::create_dir(&notes).unwrap();
@@ -3991,6 +4729,63 @@ mod tests {
         let notes = notes.canonicalize().unwrap();
         (dir, db, notes)
     }
+    #[test]
+    fn folder_times_include_unindexed_descendants_and_invalidate_only_changed_branches() {
+        let (_dir, store, root) = setup();
+        let deep = root.join("a/nested");
+        let other = root.join("b");
+        fs::create_dir_all(&deep).unwrap();
+        fs::create_dir(&other).unwrap();
+        let write = |path: &Path, seconds| {
+            fs::File::create(path).unwrap()
+                .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(seconds)))
+                .unwrap();
+        };
+        let times = |hidden| {
+            let mut rows = store.entries(&root, hidden).unwrap();
+            store.fill_folder_times(&mut rows, hidden).unwrap();
+            rows.into_iter().map(|row| row.modified_ms).collect::<Vec<_>>()
+        };
+        let change = |path: &Path| store.invalidate_folder_times(&Ok(
+            notify::Event::new(notify::EventKind::Any).add_path(path.to_owned())
+        ));
+        let file = deep.join("cover.png");
+        let sibling = other.join("doc.md");
+        write(&root.join("a/old.md"), 10);
+        write(&deep.join(".hidden"), 90);
+        write(&file, 30);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&deep, other.join("link")).unwrap();
+        assert_eq!(times(false), [Some(30000), None]);
+        write(&file, 40);
+        write(&sibling, 50);
+        assert_eq!(times(false), [Some(30000), None]); // hits, including the empty folder
+        change(&file);
+        assert_eq!(times(false), [Some(40000), None]);
+        change(&sibling);
+        assert_eq!(times(false), [Some(40000), Some(50000)]);
+        fs::remove_file(&file).unwrap();
+        change(&file);
+        assert_eq!(times(false), [Some(10000), Some(50000)]);
+        assert_eq!(times(true), [Some(90000), Some(50000)]);
+        store.remove_path(&deep).unwrap();
+        assert_eq!(times(true), [Some(10000), Some(50000)]);
+    }
+
+    #[test]
+    fn directory_entries_include_unindexed_file_times_in_name_order() {
+        let (_dir, store, root) = setup();
+        for (name, seconds) in [("a.md", 1_700_000_000), ("b.png", 1_700_000_060)] {
+            fs::File::create(root.join(name)).unwrap()
+                .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(seconds)))
+                .unwrap();
+        }
+        let entries = store.entries(&root, false).unwrap();
+        assert_eq!(entries[0].name, "a.md");
+        assert_eq!(entries[0].modified_ms, Some(1_700_000_000_000));
+        assert_eq!(entries[1].modified_ms, Some(1_700_000_060_000));
+    }
+
     #[test]
     fn quick_search_opens_the_indexed_reply_from_the_same_chat_turn() {
         let (_dir, store, root) = setup();
@@ -4883,17 +5678,20 @@ while [ ! -f "$(dirname "$0")/release" ]; do sleep 0.02; done
         let store = Store::open(&path).unwrap();
         let mut settings = store.settings().unwrap();
         assert_eq!(settings.jev.url, "https://api.zleap.com/v1");
+        assert!(!settings.jev.use_full_url);
         assert_eq!(settings.jev.model, "Zev-1");
         assert_eq!(crate::models::endpoint(&settings.jev, true), "https://api.zleap.com/v1/systemone");
         assert!(!settings.jev.has_key);
         assert_eq!(settings.jev.auth_mode, crate::types::ModelAuthMode::Bearer);
 
         settings.jev.url = "https://openrouter.ai/api/alpha/decisions".into();
+        settings.jev.use_full_url = true;
         settings.jev.model = "typesafe/jev-1.13".into();
         store.save_settings(&settings).unwrap();
         drop(store);
         let saved = Store::open(&path).unwrap().settings().unwrap();
         assert_eq!(saved.jev.url, settings.jev.url);
+        assert!(saved.jev.use_full_url);
         assert_eq!(saved.jev.model, settings.jev.model);
     }
     #[test]
@@ -5122,6 +5920,28 @@ while [ ! -f "$(dirname "$0")/release" ]; do sleep 0.02; done
         assert_eq!(restored.language, "zh-CN");
     }
     #[test]
+    fn model_headers_survive_settings_without_the_field_and_clear_when_empty() {
+        let (_dir, store, _) = setup();
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert("x-opencode-session".to_string(), "sag-wiki".to_string());
+        let mut settings = store.settings().unwrap();
+        settings.answer.headers = Some(headers.clone());
+        store.save_settings(&settings).unwrap();
+        assert_eq!(store.settings().unwrap().answer.headers, Some(headers.clone()));
+
+        // An older client omits the field entirely; the stored map stays.
+        let mut older = store.settings().unwrap();
+        older.answer.headers = None;
+        store.save_settings(&older).unwrap();
+        assert_eq!(store.settings().unwrap().answer.headers, Some(headers));
+
+        // The settings UI sends an explicit empty map when the user clears it.
+        let mut cleared = store.settings().unwrap();
+        cleared.answer.headers = Some(std::collections::BTreeMap::new());
+        store.save_settings(&cleared).unwrap();
+        assert_eq!(store.settings().unwrap().answer.headers, Some(std::collections::BTreeMap::new()));
+    }
+    #[test]
     fn search_summary_reference_count_defaults_to_ten_and_has_no_fixed_maximum() {
         let (dir, store, _) = setup();
         let mut settings = store.settings().unwrap();
@@ -5142,7 +5962,7 @@ while [ ! -f "$(dirname "$0")/release" ]; do sleep 0.02; done
     fn context_budget_above_128000_persists_without_an_upper_limit() {
         let (dir, store, _) = setup();
         let mut settings = store.settings().unwrap();
-        for budget in [131_072, 200_000, 1_048_576] {
+        for budget in [65_536, 0, 4096, 131_072, 200_000, 1_048_576] {
             settings.answer_context_tokens = budget;
             store.save_settings(&settings).unwrap();
             assert_eq!(store.settings().unwrap().answer_context_tokens, budget);
@@ -5169,6 +5989,8 @@ while [ ! -f "$(dirname "$0")/release" ]; do sleep 0.02; done
                 system_prompt: "中文".into(),
                 reasoning_effort: Some(ReasoningEffort::Low),
                 sag2_enabled: false,
+                markdown_writing_enabled: false,
+                enabled_skills: vec![],
                 mcp_servers: vec!["wiki".into()],
                 mcp_tools: [("wiki".into(), vec!["read_wiki_structure".into()])].into(),
             },
@@ -5186,6 +6008,8 @@ while [ ! -f "$(dirname "$0")/release" ]; do sleep 0.02; done
             Some(ReasoningEffort::Low)
         );
         assert!(!saved.model_profiles["first"].sag2_enabled);
+        assert!(!saved.model_profiles["first"].markdown_writing_enabled);
+        assert!(saved.model_profiles["second"].markdown_writing_enabled);
         assert!(saved.model_profiles["second"].sag2_enabled);
         assert!(saved.model_profiles["second"].mcp_servers.is_empty());
         assert_eq!(
@@ -5202,6 +6026,45 @@ while [ ! -f "$(dirname "$0")/release" ]; do sleep 0.02; done
         assert!(store.save_settings(&settings).is_err());
         assert_eq!(store.settings().unwrap().max_tool_calls, 0);
     }
+    #[test]
+    fn conversation_pages_keep_history_separate_and_search_unloaded_answers() -> Result<()> {
+        let (_dir, store, _) = setup();
+        let message: Message = serde_json::from_value(serde_json::json!({
+            "question":"原始问题", "answer":"内容", "evidence":[], "model":"test", "scope":[],
+            "references":[], "status":"complete", "error":null, "retrieval_question":"secret"
+        }))?;
+        for i in 0..1002 {
+            let mut turn = message.clone();
+            turn.help = i == 1001;
+            if i == 0 { turn.answer = "中文 Tracing".into(); }
+            store.put_conversation(&Conversation {
+                id: format!("c{i:04}"), title: format!("讨论 {i}"), updated: i / 2,
+                deleted: i == 1000, messages: vec![turn],
+            })?;
+        }
+        let first = store.conversation_page(false, 0, Some(30), None)?;
+        assert_eq!(first.len(), 30);
+        assert!(serde_json::to_value(&first[0])?.get("messages").is_none());
+        let mut ids = Vec::new();
+        for offset in (0..1000).step_by(30) {
+            ids.extend(store.conversation_page(false, offset, Some(30), None)?.into_iter().map(|row| row.id));
+        }
+        assert_eq!(ids.len(), 1000);
+        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), 1000);
+        assert_eq!(store.conversation_page(true, 0, None, None)?.len(), 1);
+        let found = store.conversation_page(false, 0, Some(30), Some("讨论 TRACING"))?;
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].snippet.as_deref(), Some("原始问题\n中文 Tracing"));
+        assert_eq!(store.conversation(&found[0].id)?.messages[0].answer, "中文 Tracing");
+        assert!(store.conversation_page(false, 0, Some(30), Some("secret"))?.is_empty());
+        store.set_conversations_deleted(&ids, true)?;
+        assert!(store.conversation("c0000").is_err());
+        assert!(store.conversation_page(false, 0, None, None)?.is_empty());
+        store.set_conversations_deleted(&ids, false)?;
+        assert_eq!(store.conversation_page(false, 0, None, None)?.len(), 1000);
+        Ok(())
+    }
+
     #[test]
     fn clearing_conversations_removes_hidden_history_and_database_log_bytes() {
         let (dir, store, _) = setup();
@@ -5226,6 +6089,29 @@ while [ ! -f "$(dirname "$0")/release" ]; do sleep 0.02; done
         }
         assert_eq!(store.roots().unwrap().len(), roots.len());
         assert_eq!(store.settings().unwrap().answer.model, settings.answer.model);
+    }
+
+    #[test]
+    fn clearing_conversations_removes_tool_results() {
+        let (_dir, store, _) = setup();
+        let directory = store.docling.data_directory().join("tool-results").join("c1");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("0123456789abcdef.json"), "result").unwrap();
+        store.clear_conversations().unwrap();
+        assert!(!directory.exists());
+    }
+
+    #[test]
+    fn cleanup_tool_results_removes_expired_files() {
+        let (_dir, store, _) = setup();
+        let directory = store.docling.data_directory().join("tool-results").join("c1");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("0123456789abcdef.json"), "result").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        store
+            .cleanup_tool_results(std::time::Duration::from_millis(1))
+            .unwrap();
+        assert!(!directory.exists());
     }
 
     #[test]
@@ -5442,6 +6328,35 @@ while [ ! -f "$(dirname "$0")/release" ]; do sleep 0.02; done
         assert!(store.search_entries("udget", &[], 1, &cancel).is_err());
     }
     #[test]
+    fn quick_ranking_reuses_offsets_but_rereads_content_and_tracks_unindexed_names() {
+        let (_dir, store, root) = setup();
+        let file = root.join("plan.md");
+        fs::write(&file, "uniqueneedle old value").unwrap();
+        store.index_file(root.to_str().unwrap(), &file, 100).unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let search = || store.search_quick_page("uniqueneedle", &[], 1, &cancel).unwrap();
+        assert_eq!(search().hits.len(), 1);
+        let cached = || store.query_cache.lock().unwrap().quick.values().next().unwrap().clone();
+        let first = cached();
+        assert!(first.rows[0].0.as_ref().unwrap().content.is_empty());
+        assert_eq!(search().hits.len(), 1);
+        assert!(Arc::ptr_eq(&first, &cached()));
+        fs::write(&file, "different content before reindex").unwrap();
+        assert!(search().hits.is_empty());
+        fs::write(&file, "uniqueneedle updated content").unwrap();
+        store.index_file(root.to_str().unwrap(), &file, 100).unwrap();
+        assert!(matches!(&search().hits[0], QuickSearchHit::Candidate(c) if c.content.contains("updated")));
+        assert!(!Arc::ptr_eq(&first, &cached()));
+        let image = root.join("uniqueneedle.png");
+        fs::write(&image, []).unwrap();
+        assert_eq!(search().hits.len(), 2);
+        fs::remove_file(&image).unwrap();
+        assert_eq!(search().hits.len(), 1);
+        cancel.cancel();
+        assert!(store.search_quick_page("uniqueneedle", &[], 1, &cancel).is_err());
+    }
+
+    #[test]
     fn search_quick_page_merges_names_and_content_before_pagination() {
         let (_dir, store, root) = setup();
         let directory = root.join("selected");
@@ -5598,6 +6513,40 @@ while [ ! -f "$(dirname "$0")/release" ]; do sleep 0.02; done
         corpus.diversify(&mut candidates);
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].score, 0.9);
+    }
+
+    #[test]
+    fn title_cache_survives_restart_and_reuses_unchanged_names_within_scope() -> Result<()> {
+        let (dir, store, root) = setup();
+        let database = dir.path().join("app/db.sqlite");
+        let path = root.join("Café.md");
+        fs::write(&path, "alpha")?;
+        fs::write(root.join("Cafe.md"), "beta")?;
+        store.scan(root.to_str().unwrap(), |_| {})?;
+        let selected = [path_text(&path)?];
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let repair = |store: &Store, scope| -> Result<String> {
+            let index = store.retrieval_titles_in_scope(scope, &[], &cancel)?;
+            index.repair("cafe.md", |term| Ok(term == text::tokenize("Café.md").join(" ")))
+        };
+        let exact = SearchScope::Files(&selected);
+        assert_eq!(repair(&store, exact)?, "café.md");
+        assert_eq!(repair(&store, SearchScope::Paths(&[]))?, "cafe.md");
+        drop(store);
+        let store = Store::open(&database)?;
+        store.connection().execute_batch("CREATE TEMP TRIGGER no_rewrite BEFORE INSERT ON retrieval_titles
+            BEGIN SELECT RAISE(ABORT,'unchanged title rewritten'); END;")?;
+        assert_eq!(repair(&store, exact)?, "café.md");
+        fs::write(&path, "changed content")?;
+        fs::remove_file(root.join("Cafe.md"))?;
+        store.scan(root.to_str().unwrap(), |_| {})?;
+        assert_eq!(repair(&store, SearchScope::Paths(&[]))?, "café.md");
+        assert_eq!(store.connection().query_row("SELECT count(*) FROM retrieval_titles", [], |r| r.get::<_, usize>(0))?, 1);
+        store.connection().execute_batch("DROP TABLE retrieval_titles")?;
+        drop(store);
+        let legacy = Store::open_read_only(&database)?;
+        assert_eq!(repair(&legacy, exact)?, "café.md");
+        Ok(())
     }
 
     #[test]
@@ -6185,7 +7134,7 @@ while [ ! -f "$(dirname "$0")/release" ]; do sleep 0.02; done
     #[test]
     fn query_cache_is_bounded_and_older_readers_cannot_replace_newer_generation() {
         let mut cache = QueryCache::default();
-        let mut key = CandidateQuery { expression: "alpha".into(), required: None,
+        let mut key = CandidateQuery { scoped_rank: false, expression: "alpha".into(), required: None,
             scope: vec![], files_only: false, references: vec![], excluded: vec![], limit: 0 };
         for limit in 0..=QUERY_CACHE_ENTRIES {
             key.limit = limit;
@@ -6768,6 +7717,11 @@ while [ ! -f "$(dirname "$0")/release" ]; do sleep 0.02; done
         let mut far = candidate(&output, "line four", vec![(4, 4)]);
         store.attach_figures(&mut far);
         assert!(far.figures.is_empty());
+        // Bridge small internal gaps when the chunker omits a bare image line inside a passage.
+        let mut bridged = candidate(&output, "line one\nline three", vec![(1, 1), (3, 3)]);
+        store.attach_figures(&mut bridged);
+        assert_eq!(bridged.figures.len(), 1);
+        assert_eq!(bridged.figures[0].caption, "趋势");
         // Markdown names its own images; files outside the knowledge folders are dropped.
         fs::create_dir_all(root.join("img")).unwrap();
         fs::write(root.join("img/logo.png"), b"png").unwrap();
@@ -6780,6 +7734,106 @@ while [ ! -f "$(dirname "$0")/release" ]; do sleep 0.02; done
         let mut code = candidate(&root.join("main.rs"), "![Logo](img/logo.png)", vec![(1, 1)]);
         store.attach_figures(&mut code);
         assert!(code.figures.is_empty());
+    }
+
+    #[test]
+    fn attach_figures_bridges_blank_line_padded_images_and_recovers_missing_manifest_entries() {
+        let (_dir, store, root) = setup();
+        let source_pdf = root.join("book.pdf");
+        fs::write(&source_pdf, b"%PDF-1.4\n").unwrap();
+        let converted_dir = root.join(".sag-converted");
+        let assets = converted_dir.join(".sag-mineru-assets/deadbeef/images");
+        fs::create_dir_all(&assets).unwrap();
+        let fig1 = crate::figures::test_png(400, 300, 1);
+        let fig2 = crate::figures::test_png(400, 300, 2);
+        fs::write(assets.join("page_591_a.png"), &fig1).unwrap();
+        fs::write(assets.join("page_591_b.png"), &fig2).unwrap();
+
+        let output = converted_dir.join("book.pdf.md");
+        // Write a partial manifest containing only fig1, omitting fig2 (simulating a truncated manifest).
+        let collector = crate::figures::FigureCollector::new(&output).unwrap();
+        let id1 = collector.add_bytes(&fig1, "png", "Figure 18.40a Bootstrapped inverter.", None).unwrap().unwrap();
+        let marked = format!(
+            concat!(
+                "Figure 18.40a shows an NMOS bootstrapped inverter.\n",
+                "\n",
+                "![](.sag-mineru-assets/deadbeef/images/page_591_a.png)<!--sag-figure:{id1}-->\n",
+                "\n",
+                "(a) Bootstrapped inverter\n",
+                "\n",
+                "![](.sag-mineru-assets/deadbeef/images/page_591_b.png)\n",
+                "\n",
+                "Figure 18.40 NMOS drivers.\n",
+            ),
+            id1 = id1
+        );
+        let cleaned = collector.finalize(&marked).unwrap();
+        fs::write(&output, &cleaned).unwrap();
+        crate::figures::publish(&output).unwrap();
+        // Register the conversion so authorize_image accepts .sag-mineru-assets under .sag-converted.
+        let source_canonical = source_pdf.canonicalize().unwrap();
+        let output_canonical = output.canonicalize().unwrap();
+        store.connection().execute(
+            "INSERT INTO conversions (source, root, source_hash, output, output_hash, valid, mtime, size) VALUES (?1, ?2, 's', ?3, 'o', 1, 0, 1)",
+            params![path_text(&source_canonical).unwrap(), path_text(&root).unwrap(), path_text(&output_canonical).unwrap()],
+        ).unwrap();
+
+        // Chunker strips image lines, leaving a gap of 4 between text lines (1->5 and 5->9).
+        let mut passage = Candidate {
+            id: 1,
+            document_id: 1,
+            path: path_text(&output_canonical).unwrap(),
+            source_path: Some(path_text(&source_canonical).unwrap()),
+            title: "book.pdf.md".into(),
+            heading: "NMOS Clock Driver".into(),
+            content: "Figure 18.40a shows an NMOS bootstrapped inverter.\n\n(a) Bootstrapped inverter\n\nFigure 18.40 NMOS drivers.".into(),
+            start_line: 1,
+            end_line: 9,
+            source_ranges: vec![(1, 1), (5, 5), (9, 9)],
+            source_spans: vec![],
+            figures: vec![],
+            bm25: 0.,
+            score: 0.,
+            previous_score: None,
+            table_row: false,
+            order: 0,
+            hash: String::new(),
+        };
+        store.attach_figures(&mut passage);
+        assert_eq!(passage.figures.len(), 2, "both manifest and fallback figures attach without duplicates: {:?}", passage.figures);
+        assert_eq!(passage.figures[0].caption, "Figure 18.40a Bootstrapped inverter.");
+        assert_eq!(passage.figures[1].caption, "Figure 18.40 NMOS drivers.");
+
+        // Real chunked plain Markdown also recovers its image even though chunking stripped the link.
+        fs::create_dir_all(root.join("pics")).unwrap();
+        fs::write(root.join("pics/driver.png"), &fig2).unwrap();
+        let note = root.join("driver.md");
+        fs::write(&note, "Intro paragraph.\n\n![Driver Schematic](pics/driver.png)\n\nClosing caption.\n").unwrap();
+        let chunks = text::chunks_for_file(&fs::read_to_string(&note).unwrap(), 512, &note);
+        assert!(!chunks[0].content.contains("pics/driver.png"), "chunker strips image destination");
+        let mut md_candidate = Candidate {
+            id: 2,
+            document_id: 2,
+            path: path_text(&note.canonicalize().unwrap()).unwrap(),
+            source_path: None,
+            title: "driver.md".into(),
+            heading: String::new(),
+            content: chunks[0].content.clone(),
+            start_line: chunks[0].ranges.first().map_or(1, |r| r.0),
+            end_line: chunks[0].ranges.last().map_or(1, |r| r.1),
+            source_ranges: chunks[0].ranges.clone(),
+            source_spans: vec![],
+            figures: vec![],
+            bm25: 0.,
+            score: 0.,
+            previous_score: None,
+            table_row: false,
+            order: 0,
+            hash: String::new(),
+        };
+        store.attach_figures(&mut md_candidate);
+        assert_eq!(md_candidate.figures.len(), 1);
+        assert_eq!(md_candidate.figures[0].caption, "Driver Schematic");
     }
 
     #[test]

@@ -3,6 +3,7 @@ import {afterEach,expect,it,vi} from 'vitest';
 import {mount,unmount,tick} from 'svelte';
 import {get} from 'svelte/store';
 import App from '../src/App.svelte';
+import {connected} from '../src/lib/channel-client';
 import {version} from '../package.json';
 import SettingsPanel from '../src/components/Settings.svelte';
 import RichEditor from '../src/components/RichEditor.svelte';
@@ -113,17 +114,18 @@ it('restores saved English across all settings pages and preserves original file
  expect(document.body.textContent).toContain('用户原来的问题');expect(document.body.textContent).toContain('资料');
  expect(document.querySelector('.workspace-switch')?.textContent).toContain('Chat');
  click('Settings');await tick();
+ const discoverPages=connected?['Discover settings']:[];
  expect([...document.querySelectorAll('.settings-nav-group')].map(group=>[
   group.getAttribute('aria-label'),
   [...group.querySelectorAll('button')].map(button=>button.textContent?.trim()),
  ])).toEqual([
   ['Application',['General','Appearance','Shortcuts']],
-  ['Knowledge base',['Data sources','File settings','Web Clipper']],
+  ['Knowledge base',['Data sources','File settings','Web Clipper',...discoverPages]],
   ['Search & Q&A',['Model settings','Chat settings','Search settings']],
   ['Connections & services',['CLI settings','Remote services','Network proxy']],
   ['Other',['Data and privacy','About']],
  ]);
- for(const page of ['General','Appearance','Data sources','File settings','Shortcuts','Model settings','Chat settings','Search settings','Data and privacy','About']){
+ for(const page of ['General','Appearance','Data sources','File settings',...discoverPages,'Shortcuts','Model settings','Chat settings','Search settings','Data and privacy','About']){
   click(page,document.querySelector('.settings-nav')!);await tick();
   expect(document.querySelector('.settings-page-heading h2')?.textContent).toBe(page);
   if(page==='Chat settings')expect(document.querySelector('.settings-content')?.textContent).toContain('MCP servers');
@@ -262,4 +264,30 @@ it('定时导入共用聊天文件夹和工具开关，并按来源自动保存'
  await vi.waitFor(()=>expect(document.querySelector<HTMLInputElement>(`${selector} input[type="time"]`)?.value).toBe('09:00'));
  expect(invoke).toHaveBeenCalledWith('get_chat_import_schedule',{source:'claude'});
  expect(invoke).toHaveBeenCalledWith('list_chat_sessions',{source:'claude',sourceRoot:'/claude-chats',query:{page:0,search:'',project:''}});
+});
+
+it('keeps cost estimates off until saved and explains the different sources of token counts',async()=>{
+ setLanguage('zh-CN');
+ const onSave=vi.fn();
+ const toggle=()=>document.querySelector<HTMLButtonElement>('[role="switch"][aria-label="费用预估"]')!;
+ app=mount(SettingsPanel,{target:document.body,props:{value:settings,initial:'models',onSave,onClose:vi.fn()}});
+ await tick();
+ expect(toggle().getAttribute('aria-checked')).toBe('false');
+ expect(document.querySelector('.cost-settings')!.textContent).toContain('各模型厂商公布的单价');
+ const explanation=document.querySelector('.cost-settings details')!.textContent;
+ expect(explanation).toContain('输入 Token 数 × 输入单价');
+ expect(explanation).toContain('输出 Token 数 × 输出单价');
+ expect(explanation).toContain('摘要计入本轮输出和下轮输入');
+ toggle().click();await tick();
+ expect(settings.show_cost_estimates).toBeUndefined();
+ click('保存设置');
+ await vi.waitFor(()=>expect(onSave.mock.calls[0][0].show_cost_estimates).toBe(true));
+ const saved=onSave.mock.calls[0][0];
+ await unmount(app);
+ app=mount(SettingsPanel,{target:document.body,props:{value:saved,initial:'models',onSave,onClose:vi.fn()}});
+ await tick();
+ expect(toggle().getAttribute('aria-checked')).toBe('true');
+ toggle().click();await tick();
+ click('保存设置');
+ await vi.waitFor(()=>expect(onSave.mock.calls[1][0].show_cost_estimates).toBe(false));
 });

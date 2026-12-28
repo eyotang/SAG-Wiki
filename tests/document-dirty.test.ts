@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import {afterEach,beforeEach,expect,it,vi} from 'vitest';
 import {mount,tick,unmount} from 'svelte';
+import {chooseDocumentAction} from './document-menu';
 import App from '../src/App.svelte';
 
 const {invoke}=vi.hoisted(()=>({invoke:vi.fn()}));
@@ -29,7 +30,8 @@ async function openEditor(create=false){
  await vi.waitFor(()=>expect(document.querySelector('.simple-file-list [title="/notes"]')).not.toBeNull());
  document.querySelector<HTMLButtonElement>('.simple-file-list [title="/notes"]')!.click();
  await vi.waitFor(()=>expect(document.querySelector('.simple-file-list [title="/notes/doc.md"]')).not.toBeNull());
- document.querySelector<HTMLButtonElement>(create?'.library-folder-action':'.simple-file-list [title="/notes/doc.md"]')!.click();
+ if(create)await chooseDocumentAction('空白文档');
+ else document.querySelector<HTMLButtonElement>('.simple-file-list [title="/notes/doc.md"]')!.click();
  await vi.waitFor(()=>expect(document.querySelector('.tiptap')).not.toBeNull());await tick();
  if(!create){document.querySelector<HTMLButtonElement>('.edit-document')!.click();await tick();}
  await new Promise(resolve=>setTimeout(resolve,150));
@@ -72,4 +74,26 @@ it('末尾为代码块的文档初始化不会提示保存',async()=>{
  expect(document.querySelector('.document-status')?.textContent).toBe('已保存');
  await leaveEditor();
  expect(document.querySelector('[role="dialog"]')).toBeNull();
+});
+
+for(const create of [false,true])it(`${create?'新建':'已有'}文档切换标签时保留编辑器、草稿和撤销记录`,async()=>{
+ await openEditor(create);
+ const editor=document.querySelector<HTMLElement>('#rich-editor .tiptap')!;
+ const paste=new Event('paste',{bubbles:true,cancelable:true});
+ Object.defineProperty(paste,'clipboardData',{value:{getData:(format:string)=>format==='text/plain'?'跨标签编辑':''}});
+ editor.dispatchEvent(paste);await tick();
+ for(const tab of ['对话','搜索','文件']){
+  document.querySelector<HTMLButtonElement>(`.workspace-switch [title^="${tab}"]`)!.click();
+  await tick();
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  expect(document.querySelector<HTMLElement>('.wysiwyg-editor')!.hidden).toBe(tab!=='文件');
+ }
+ expect(document.querySelector('#rich-editor .tiptap')).toBe(editor);
+ expect(editor.textContent).toContain('跨标签编辑');
+ expect(editor.getAttribute('contenteditable')).toBe('true');
+ expect(document.querySelector('.document-status')?.textContent).toBe('未保存');
+ expect(document.querySelector<HTMLButtonElement>('[aria-label="撤销"]')?.disabled).toBe(false);
+ expect(invoke.mock.calls.some(([command])=>command==='delete_draft'||command==='save_document')).toBe(false);
+ await leaveEditor();
+ expect(document.querySelector('[role="dialog"]')?.textContent).toContain('还有未保存内容');
 });

@@ -7,9 +7,13 @@ File sharing lets you send Markdown documents, folders, and referenced images to
 
 Files are encrypted before upload and stored temporarily in encrypted form. Recipients can download and view them using the share code, which expires after one hour.
 
+To share ongoing updates, see [Publish a website](/en/docs/publish).
+
 ## Share files
 
 In the desktop app, right-click a Markdown file or folder and choose **Share**. SAG packages Markdown documents and the local images they reference. Folder shares preserve their structure and skip other files and unreferenced images. Sizes are shown in B, KB or MB. Review the document count, image count and size, then choose **Share** and send the `SAG-XXXXXXXX` code.
+
+If a UTF-8 Markdown file contains invisible NUL characters, SAG removes them from the shared copy during packaging and reports the count in the desktop preview and CLI. The original file stays intact.
 
 ![Sharing Markdown and referenced images](/images/product-share-en.png)
 
@@ -26,19 +30,19 @@ Copy the share code you received, then open or switch back to SAG Wiki. It autom
 
 Codes contain eight letters and digits. The `SAG-` prefix is optional when entering a code.
 
-Open the **Receive share** tab in the Add folder window, or right-click an empty area of the file list and choose **Receive share**. The right-click action opens a standalone receive dialog without tabs. Enter the code and download. You can also use **Settings → Data sources → Share → Enter share code**. Opening from an empty area inside a folder uses that folder as the save location. The overview and other entry points use your configured default (`sag-wiki/share/share-name/` inside Documents). You can change it for this download without changing the saved default. Existing folders are preserved and duplicate names receive a numbered suffix. Completed downloads are added to your knowledge base.
+In **Files**, open **New folder → Receive share** or right-click empty space and choose **Receive share**. Both use the current folder by default. Enter the share code and confirm the save location before downloading.
+
+From the overview, the **Add folder** window, or **Settings → Data sources → Share → Enter share code**, downloads use the configured default (`sag-wiki/share/share-name/` in Documents). Changing the folder for one download does not change that default. SAG Wiki numbers duplicate folders and adds the download to your knowledge base.
 
 ![Receive a share and choose a save location](/images/product-receive-en.png)
 
-## Default folder and clipboard
-
-Use **Settings → Data sources → Share** to change the default download folder or turn **Detect share codes in clipboard** off or back on. Changes are saved immediately.
+Change the default folder or disable clipboard detection in [Data sources](/en/docs/source-settings#share).
 
 ## Share history and cancellation
 
 Select **Share history** at the bottom left of the sharing dialog, or open **Settings → Data sources → Share → Share history → View**, to see names, codes, sharing times and expiration times for shares created on this device. Records are stored locally and deleted automatically after expiration, including cleanup on the next app start. Only shares created after this feature is enabled can be recorded.
 
-Choose **Cancel share** for an active share and confirm. The code stops working immediately; cancellation reports success after the server deletes the corresponding OSS file. Deletion failures are shown and can be retried. Previously downloaded copies are unaffected. After successful cancellation, the local record is deleted and removed from the list immediately. Failed cancellations retain the record for retry.
+Choose **Cancel share** for an active share. Check the share code in the dialog, then choose **Confirm cancellation**. The code stops working immediately; cancellation reports success after the server deletes the corresponding OSS file. Deletion failures are shown and can be retried. Previously downloaded copies are unaffected. After successful cancellation, the local record is deleted and removed from the list immediately. Failed cancellations retain the record for retry.
 
 ## Expiration
 
