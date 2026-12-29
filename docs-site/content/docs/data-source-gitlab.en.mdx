@@ -7,6 +7,16 @@ GitLab is a platform for hosting Git repositories and developing software, avail
 
 1. In **Settings → Data sources → GitLab → Configure**, enter the project's root HTTPS URL. Public projects can connect directly. For private projects, enter an access token with `read_api` scope and read access to the project.
 2. Click **Browse branches**, expand a branch, and select folders or individual documents. You can also select the entire branch. SAG imports README, `.md`, and `.markdown` files, including those in the selected folders' subfolders.
-3. Set the sync frequency and click **Save and import**. GitLab.com and self-managed GitLab instances reachable over public HTTPS are supported. The default destination is under `sag-wiki/data-sources/gitlab/`.
+3. Set the sync frequency and click **Save and import**. GitLab.com and self-managed HTTPS instances are supported; private-network instances require the explicit option below. The default destination is under `sag-wiki/data-sources/gitlab/`.
 
 ![Select a folder or Markdown file in a GitLab branch](/images/product-source-gitlab-en.png)
+
+## Private-network GitLab
+
+Enable **Allow LAN addresses for this GitLab hostname** below the project URL, then select **Browse branches** to verify and save. The option defaults to off and is stored per connection. Existing connections can enable it in **Configure**; leaving the token blank preserves the saved credential.
+
+Use a hostname-based project root HTTPS URL, such as `https://gitlab.example.net/group/project`. The option permits only that exact hostname to resolve to ordinary private addresses (IPv4 private networks or IPv6 ULA). New connections use normal DNS resolution without pinning an IP, so IP changes do not require reconfiguration. Other hostnames, subdomains, and other data sources retain their existing network restrictions.
+
+HTTPS certificate verification and the ban on automatic redirects remain enabled. Loopback, link-local, and other disallowed special addresses remain blocked; IP-literal project URLs are not supported by this option. For a GitLab certificate signed by an enterprise CA, the container must trust that CA; LAN access does not disable certificate verification. The token still requires `read_api` access to the target project.
+
+![Allow a GitLab hostname to resolve to LAN addresses](/images/product-source-gitlab-lan-en.png)

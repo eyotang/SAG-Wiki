@@ -214,6 +214,8 @@ fn normal_connection(mut connection: Connection) -> Result<Connection> {
     ensure!(!connection.user_access || connection.platform.supports_account_login(), "此数据源不支持账号授权");
     connection.app_id = connection.app_id.trim().into();
     connection.address = connection.address.trim().into();
+    ensure!(!connection.allow_lan || connection.platform == Platform::Gitlab,
+        "允许内网访问仅适用于 GitLab 连接");
     match connection.platform {
         Platform::Github => connection.address = remote::github_address(&connection.address)?,
         Platform::Gitlab => connection.address = remote::gitlab_address(&connection.address)?,
@@ -251,6 +253,10 @@ fn normal_connection(mut connection: Connection) -> Result<Connection> {
                 .context(if connection.drive { "请输入云盘文件夹链接或标识" } else { "请输入知识库子目录链接或标识" })?[1];
             connection.address = token.into();
         }
+    }
+    if connection.allow_lan {
+        ensure!(reqwest::Url::parse(&connection.address)?.domain().is_some(),
+            "允许内网访问时请填写 GitLab 域名，不支持 IP 地址");
     }
     Ok(connection)
 }

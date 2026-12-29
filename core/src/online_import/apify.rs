@@ -472,6 +472,7 @@ fn apify_source(actor: &Value, directory: &str) -> Result<Source> {
         id,
         name: name.into(),
         connection: Connection {
+            allow_lan: false,
             platform: Platform::Apify,
             drive: false,
             user_access: false,
@@ -788,6 +789,7 @@ pub(super) async fn handle(
                     id,
                     name: String::new(),
                     connection: Connection {
+                        allow_lan: false,
                         platform: Platform::Apify,
                         drive: false,
                         user_access: false,

@@ -774,6 +774,7 @@ mod tests {
             })),
         });
         let mut connection = Connection {
+            allow_lan: false,
             platform: Platform::Feishu,
             drive: false,
             user_access: true,
@@ -826,6 +827,7 @@ mod tests {
             id: String::new(),
             name: account_name(platform).into(),
             connection: Connection {
+                allow_lan: false,
                 platform,
                 drive,
                 user_access: true,

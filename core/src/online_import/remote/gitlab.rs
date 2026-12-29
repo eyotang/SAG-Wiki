@@ -37,6 +37,52 @@ pub(in crate::online_import) fn gitlab_address(address: &str) -> Result<String> 
     Ok(url.into())
 }
 
+// This resolver belongs only to one explicitly opted-in GitLab connection.
+// Resolve afresh when the HTTP client opens a connection; never pin an IP.
+#[derive(Clone)]
+struct GitlabDns {
+    host: String,
+}
+
+impl GitlabDns {
+    fn allows(&self, host: &str, ip: std::net::IpAddr) -> bool {
+        super::public_ip(ip) || (host.eq_ignore_ascii_case(&self.host) && private_ip(ip))
+    }
+}
+
+fn private_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => ip.is_private(),
+        std::net::IpAddr::V6(ip) => ip.to_ipv4_mapped()
+            .map(|ip| ip.is_private()).unwrap_or_else(|| ip.is_unique_local()),
+    }
+}
+
+impl reqwest::dns::Resolve for GitlabDns {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let policy = self.clone();
+        Box::pin(async move {
+            let addresses = tokio::net::lookup_host((name.as_str(), 0)).await?
+                .collect::<Vec<_>>();
+            if addresses.is_empty() || !addresses.iter().all(|address| policy.allows(name.as_str(), address.ip())) {
+                return Err(std::io::Error::other(
+                    "GitLab 内网访问仅限配置域名，且不允许回环、链路本地或其他特殊地址"
+                ).into());
+            }
+            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+pub(super) fn lan_client(connection: &sag_protocol::online_import::Connection) -> Result<reqwest::Client> {
+    ensure!(connection.platform == sag_protocol::online_import::Platform::Gitlab && connection.allow_lan,
+        "请在 GitLab 连接中明确开启内网访问");
+    let address = gitlab_address(&connection.address)?;
+    let url = Url::parse(&address)?;
+    let host = url.domain().context("允许内网访问时请填写 GitLab 域名，不支持 IP 地址")?;
+    Ok(super::client_builder().dns_resolver(std::sync::Arc::new(GitlabDns { host: host.into() })).build()?)
+}
+
 fn project_segment(path: &str) -> String {
     let mut url = Url::parse("https://gitlab.com/").unwrap();
     url.path_segments_mut().unwrap().push(path);
@@ -230,5 +276,45 @@ impl Remote {
         Ok(markdown(String::from_utf8(
             bytes(response, FILE_LIMIT).await?,
         )?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lan_policy_follows_only_the_selected_hostname_across_ip_changes() {
+        let resolver = GitlabDns { host: "gitlab.example.net".into() };
+        for address in ["172.19.70.14", "10.5.6.7", "192.168.8.9", "fd12::1234", "::ffff:172.19.70.14"] {
+            let ip = address.parse().unwrap();
+            assert!(resolver.allows("gitlab.example.net", ip), "{address}");
+            assert!(resolver.allows("GITLAB.EXAMPLE.NET", ip));
+            for host in ["other.example.net", "child.gitlab.example.net", "gitlab.example.net.evil.test"] {
+                assert!(!resolver.allows(host, ip), "{host}: {address}");
+            }
+            assert!(!super::super::public_ip(ip));
+        }
+        for address in ["127.0.0.1", "0.0.0.0", "169.254.169.254", "100.64.0.1", "224.0.0.1", "255.255.255.255", "::1", "::", "fe80::1", "ff02::1", "::ffff:127.0.0.1", "::ffff:169.254.169.254"] {
+            assert!(!resolver.allows("gitlab.example.net",address.parse().unwrap()), "{address}");
+        }
+        assert!(resolver.allows("other.example.net", "8.8.8.8".parse().unwrap()));
+    }
+
+    #[test]
+    fn lan_opt_in_is_backward_compatible_and_gitlab_hostname_only() {
+        let legacy = serde_json::json!({"platform":"gitlab","drive":false,"app_id":"","address":"https://gitlab.example.net/group/project"});
+        let mut connection: sag_protocol::online_import::Connection = serde_json::from_value(legacy).unwrap();
+        assert!(!connection.allow_lan);
+        assert!(lan_client(&connection).is_err());
+        connection.allow_lan = true;
+        assert!(lan_client(&connection).is_ok());
+        for address in ["http://gitlab.example.net/group/project", "https://127.0.0.1/group/project", "https://172.19.70.14/group/project", "https://8.8.8.8/group/project", "https://user:secret@gitlab.example.net/group/project"] {
+            connection.address = address.into();
+            assert!(lan_client(&connection).is_err(), "{address}");
+        }
+        connection.address = "https://gitlab.example.net/group/project".into();
+        connection.platform = sag_protocol::online_import::Platform::Github;
+        assert!(lan_client(&connection).is_err());
     }
 }

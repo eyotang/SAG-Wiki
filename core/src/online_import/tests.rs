@@ -12,6 +12,7 @@ async fn application_connections_save_without_oauth_and_keep_secrets_server_side
         let mut draft = example(temp.path());
         draft.id.clear();
         draft.connection = Connection {
+            allow_lan: false,
             platform, drive: false, user_access: false,
             app_id: "test-application".into(), address: String::new(),
         };
@@ -69,6 +70,7 @@ fn example(directory: &Path) -> Source {
         id: "fixture".into(),
         name: "Demo".into(),
         connection: Connection {
+            allow_lan: false,
             platform: Platform::Rss,
             drive: false,
             user_access: false,
@@ -321,7 +323,7 @@ async fn scheduler_handles_an_overdue_source_once_and_records_recovery() {
 #[test]
 fn wiki_subtree_address_accepts_only_the_matching_platform_wiki_link() {
     for (platform, host) in [(Platform::Feishu, "team.feishu.cn"), (Platform::Lark, "team.larksuite.com")] {
-        let connection = Connection { platform, drive:false, user_access:false,
+        let connection = Connection { allow_lan: false, platform, drive:false, user_access:false,
             app_id:"application".into(), address:format!("https://{host}/wiki/allowed?from=share") };
         assert_eq!(normal_connection(connection.clone()).unwrap().address, "allowed");
         for address in ["https://evil.example/wiki/allowed", "http://team.feishu.cn/wiki/allowed", "https://team.feishu.cn/docx/allowed"] {
@@ -331,4 +333,36 @@ fn wiki_subtree_address_accepts_only_the_matching_platform_wiki_link() {
         let mut token = connection; token.address = "allowed".into();
         assert_eq!(normal_connection(token).unwrap().address, "allowed");
     }
+}
+
+#[tokio::test]
+async fn gitlab_lan_option_is_persisted_without_changing_the_project_or_credentials() {
+    let temp = tempfile::tempdir().unwrap();
+    let service = Service::open(temp.path().join("data")).unwrap();
+    for id in ["busy-one", "busy-two"] {
+        service.online_import.active.lock().unwrap().insert(id.into(), CancellationToken::new());
+    }
+    let mut draft = example(temp.path());
+    draft.id.clear();
+    draft.connection.platform = Platform::Gitlab;
+    draft.connection.address = "https://gitlab.example.net/group/project".into();
+    draft.connection.allow_lan = true;
+    draft.resources = vec!["gitlab:tree:main:".into()];
+    let saved = handle(&service, Action::Save { source:draft, secret:Some("fixture-gitlab-token".into()), auth_session:None }).await.unwrap();
+    assert_eq!(saved["connection"]["allow_lan"], true);
+    assert_eq!(saved["connection"]["address"], "https://gitlab.example.net/group/project");
+    assert!(!saved.to_string().contains("fixture-gitlab-token"));
+    let mut saved: Source = serde_json::from_value(saved).unwrap();
+    assert_eq!(source(&service.store,&saved.id).unwrap().0.connection.allow_lan,true);
+    saved.connection.allow_lan = false;
+    let saved = handle(&service, Action::Save { source:saved, secret:None, auth_session:None }).await.unwrap();
+    let saved: Source = serde_json::from_value(saved).unwrap();
+    assert!(!saved.connection.allow_lan);
+    assert_eq!(models::online_secret(&service.data_dir,&saved.id).unwrap().as_deref(),Some("fixture-gitlab-token"));
+    let mut invalid = saved.connection;
+    invalid.allow_lan = true;
+    invalid.platform = Platform::Github;
+    assert!(normal_connection(invalid).is_err());
+    service.online_import.active.lock().unwrap().clear();
+    service.finish().await.unwrap();
 }

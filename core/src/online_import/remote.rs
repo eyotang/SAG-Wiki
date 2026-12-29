@@ -77,14 +77,16 @@ fn public_url(address: &str) -> Result<Url> {
     Ok(url)
 }
 
-pub(crate) fn client() -> Result<Client> {
-    Ok(Client::builder()
+fn client_builder() -> reqwest::ClientBuilder {
+    Client::builder()
         .no_proxy()
-        .dns_resolver(Arc::new(PublicDns))
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .user_agent("SAG Wiki data importer")
-        .build()?)
+}
+
+pub(crate) fn client() -> Result<Client> {
+    Ok(client_builder().dns_resolver(Arc::new(PublicDns)).build()?)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -444,7 +446,11 @@ impl Remote {
             public_url(&connection.address)?;
         }
         let mut remote = Self {
-            http: client()?,
+            http: if platform == Platform::Gitlab && connection.allow_lan {
+                gitlab::lan_client(&connection)?
+            } else {
+                client()?
+            },
             connection,
             token: token.unwrap_or_default(),
             account_limits: account_limits.clone(),
@@ -1769,6 +1775,7 @@ mod tests {
             id: "default".into(),
             name: "Repository".into(),
             connection: Connection {
+                allow_lan: false,
                 platform: Platform::Github,
                 address: "https://github.com/owner/repo".into(),
                 drive: false,
@@ -1909,6 +1916,7 @@ mod tests {
                 .build()
                 .unwrap(),
             connection: Connection {
+                allow_lan: false,
                 platform,
                 drive,
                 user_access: false,

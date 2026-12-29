@@ -48,6 +48,8 @@ pub struct Connection {
     pub drive: bool,
     #[serde(default)]
     pub user_access: bool,
+    #[serde(default)]
+    pub allow_lan: bool,
     pub app_id: String,
     pub address: String,
 }

@@ -298,6 +298,10 @@
      <label>App ID<input bind:value={draft.connection.app_id} disabled={applicationIdentity&&accountAuthorized} oninput={resetApp} autocomplete="off" /></label>
     {/if}
     {#if repository}<label>{$t(github?'GitHub 仓库链接':'GitLab 项目链接')}<input bind:value={draft.connection.address} disabled={!!draft.id} oninput={()=>resetConnection(true)} onblur={normalizeGithubAddress} placeholder={github?'https://github.com/owner/repo':'https://gitlab.com/group/project'} autocomplete="off" /></label>{/if}
+    {#if gitlab}
+     <label class="checkbox-row"><input type="checkbox" bind:checked={draft.connection.allow_lan} onchange={()=>resetConnection()} />{$t('允许访问此 GitLab 域名的内网地址')}</label>
+     <p class="secondary">{$t('仅允许此连接填写的域名解析到内网地址，IP 变化时无需重新配置。')}</p>
+    {/if}
     {#if dingtalk||ima}<label>Client ID<input bind:value={draft.connection.app_id} oninput={()=>resetConnection(true)} autocomplete="off" /></label>{/if}
     {#if platform!=='rss'&&(!applicationIdentity||!accountAuthorized)&&(!desktopAccount||!accountAuthorized||enterSecret)}<label>{usesAccountLogin?'App Secret':repository?$t('访问令牌（选填）'):dingtalk?'Client Secret':ima?'API Key':'API Token'}<input type="password" bind:value={secret} oninput={()=>{if(!desktopAccount)resetConnection(applicationIdentity);}} placeholder={draft.id&&!desktopAccount?$t('留空保留已有凭据'):''} autocomplete="off" /></label>{/if}
     {#if dingtalk}<label>{$t('操作人 Union ID')}<input bind:value={draft.connection.address} oninput={()=>resetConnection(true)} autocomplete="off" /></label>{/if}

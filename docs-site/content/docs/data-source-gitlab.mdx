@@ -7,6 +7,16 @@ GitLab 是 Git 仓库托管与软件开发平台，提供云服务，也支持�
 
 1. 在 **设置 → 数据源 → GitLab → 配置** 填入项目的 HTTPS 根地址。公开项目可直接连接。私有项目在 **访问令牌（选填）** 中填写有权读取该项目、具备 `read_api` 权限的令牌。
 2. 点 **浏览分支**，展开分支并勾选目录或文档。也可以勾选整个分支。导入范围包含 README、`.md` 和 `.markdown`，所选目录中的子目录一并导入。
-3. 设好同步频率，再点 **保存并导入**。可连接 GitLab.com，也可连接以公开 HTTPS 地址提供服务的自建 GitLab。默认保存到 `sag-wiki/data-sources/gitlab/`。
+3. 设好同步频率，再点 **保存并导入**。可连接 GitLab.com，也可连接提供 HTTPS 服务的自建 GitLab；内网实例需明确开启下述访问选项。默认保存到 `sag-wiki/data-sources/gitlab/`。
 
 ![在 GitLab 分支中选择目录或 Markdown 文件](/images/product-source-gitlab-cn.png)
+
+## 内网 GitLab
+
+在项目地址下勾选 **允许访问此 GitLab 域名的内网地址**，再点 **浏览分支** 验证并保存。此选项默认关闭，按连接保存；已有连接可在 **配置** 中开启，留空令牌会保留原凭据。
+
+填写域名形式的项目 HTTPS 根地址，例如 `https://gitlab.example.net/group/project`。开启后，只允许这个主机名解析到普通内网地址（IPv4 私有网段或 IPv6 ULA）。建立新连接时使用正常 DNS 解析，不绑定某个 IP；IP 变化不需要重新配置。该授权不包含其他域名或子域名，也不改变其他数据源的网络限制。
+
+HTTPS 证书校验与禁止自动重定向保持启用。回环地址、链路本地地址及其他不允许的特殊地址仍被拒绝；该选项不支持直接填写 IP 地址。若 GitLab 使用企业 CA 签发的证书，运行容器需信任该 CA，内网开关不会跳过证书校验。令牌仍需拥有目标项目的 `read_api` 权限。
+
+![按域名允许内网 GitLab](/images/product-source-gitlab-lan-cn.png)

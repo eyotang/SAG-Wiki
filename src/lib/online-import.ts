@@ -9,7 +9,7 @@ export const onlineSchedules={
  daily:'每天',
 } as const;
 export type OnlineSchedule=keyof typeof onlineSchedules;
-export type OnlineConnection={platform:OnlinePlatform;drive:boolean;user_access?:boolean;app_id:string;address:string};
+export type OnlineConnection={platform:OnlinePlatform;drive:boolean;user_access?:boolean;allow_lan?:boolean;app_id:string;address:string};
 export type ApiRequest={method:'GET'|'POST';url:string;query:[string,string][];headers:[string,string][];secret_header:string;body:string|null;allow_lan:boolean};
 export type ApiSourceConfig={request:ApiRequest;records_path:string;fields:string[];dedup_field:string|null;cleanup:{model:string;prompt:string}|null};
 export type OnlineSource={id:string;name:string;connection:OnlineConnection;resources:string[];directory:string;schedule:OnlineSchedule;daily_time:string;paused:boolean;api?:ApiSourceConfig};

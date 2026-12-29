@@ -3232,5 +3232,7 @@
   "此连接使用个人账号授权。请新增企业自建应用连接。": "Esta conexión utiliza la autorización de una cuenta personal. Añade una nueva conexión de aplicación personalizada.",
   "请填写有效的 App ID": "Introduce un App ID válido.",
   "知识库子目录链接或标识（选填）": "Enlace o token del directorio de la base de conocimientos (opcional)",
-  "只授权了部分目录时，填写已授权目录的链接；导入范围从该目录开始。": "Si solo hay directorios específicos autorizados, introduce el enlace de uno de ellos. La importación comienza desde ese directorio."
+  "只授权了部分目录时，填写已授权目录的链接；导入范围从该目录开始。": "Si solo hay directorios específicos autorizados, introduce el enlace de uno de ellos. La importación comienza desde ese directorio.",
+  "允许访问此 GitLab 域名的内网地址": "Permitir direcciones de red local para este host de GitLab",
+  "仅允许此连接填写的域名解析到内网地址，IP 变化时无需重新配置。": "Solo el host configurado en esta conexión puede resolverse a direcciones de red local. No es necesario reconfigurar si cambia su IP."
 }
